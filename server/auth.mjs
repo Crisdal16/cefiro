@@ -22,7 +22,30 @@ export function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(actual, expected);
 }
 
-function clientAddress(req) {
+// Contra el «DNS rebinding»: sin contraseña, solo se atiende a nombres que no puede controlar una web ajena
+// (IP de casa, localhost, el nombre del equipo, .local y Tailscale). Con contraseña, la cookie ya protege.
+export function hostAllowed(hostHeader, { passwordSet, machineName = '' } = {}) {
+  if (passwordSet) return true;
+  const host = String(hostHeader ?? '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1' || isPrivateIPv4(host)) return true;
+  if (host.endsWith('.local') || host.endsWith('.ts.net')) return true;
+  return Boolean(machineName) && host === machineName.toLowerCase();
+}
+
+// Contra CSRF: lo que cambia algo debe venir como JSON (una web ajena no puede mandarlo sin permiso)
+// y, si el navegador dice de dónde viene, desde el propio Céfiro.
+export function writeAllowed(req) {
+  if (req.method === 'GET' || req.method === 'HEAD') return true;
+  if (!/^application\/json/.test(req.headers['content-type'] ?? '')) return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try { return new URL(origin).host.toLowerCase() === String(req.headers.host ?? '').toLowerCase(); } catch { return false; }
+}
+
+export const isLoopback = (req) => ['127.0.0.1', '::1'].includes(clientAddress(req));
+
+export function clientAddress(req) {
   return String(req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
 }
 
@@ -35,8 +58,8 @@ export function isDirectLocal(req) {
 }
 
 export function createAuth(store) {
-  let fails = 0;
-  let lockedUntil = 0;
+  // Intentos fallidos por dirección: un intruso no puede dejar fuera a los de casa.
+  const tries = new Map();
 
   const readCookie = (req) => {
     const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '');
@@ -70,11 +93,18 @@ export function createAuth(store) {
       store.set('password', hashPassword(password));
       store.sessions.clear();
     },
-    checkPassword(password) {
-      if (Date.now() < lockedUntil) throw new Error('Demasiados intentos. Espera un minuto.');
+    checkPassword(password, who = '') {
+      const t = tries.get(who) ?? { fails: 0, until: 0, strikes: 0 };
+      if (Date.now() < t.until) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
       const ok = verifyPassword(password, store.get('password'));
-      if (ok) { fails = 0; return true; }
-      if (++fails >= MAX_FAILS) { fails = 0; lockedUntil = Date.now() + LOCK_MS; }
+      if (ok) { tries.delete(who); return true; }
+      if (++t.fails >= MAX_FAILS) {
+        // Cada bloqueo dura el doble que el anterior (1, 2, 4… minutos, hasta una hora).
+        t.until = Date.now() + Math.min(LOCK_MS * 2 ** t.strikes, 60 * LOCK_MS);
+        t.strikes++; t.fails = 0;
+      }
+      tries.set(who, t);
+      if (tries.size > 1000) tries.delete(tries.keys().next().value);
       return false;
     },
   };

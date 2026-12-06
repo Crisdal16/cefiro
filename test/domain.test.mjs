@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   clampSetpoint, normalizeAll, buildCommands, sceneCommands, validateScene, validateSchedule,
   isDue, minuteStamp, parseDeviceHost, isPrivateIPv4, bulkCommands, validateRule, ruleMatches, usageByDay, validatePlace,
+  dueEvent, nextRun, isPaused, endOffCommands, limitsForTarget, scenesUsedBy, placeResults,
 } from '../server/domain.mjs';
 import { hashPassword, verifyPassword, isDirectLocal } from '../server/auth.mjs';
 
@@ -72,7 +73,7 @@ test('una escena por zonas cambia primero el modo y solo toca las zonas indicada
 
 test('validación de escenas', () => {
   assert.throws(() => validateScene({ name: '', zones: {} }));
-  assert.throws(() => validateScene({ name: 'x', zones: {} }), /no cambia nada/);
+  assert.throws(() => validateScene({ name: 'x', zones: {} }), /no cambia nada/i);
   assert.throws(() => validateScene({ name: 'x', zones: { '1:1': { setpoint: 80 } } }));
   assert.deepEqual(validateScene({ name: ' Noche ', mode: '', zones: { '1:2': { on: true, setpoint: '21.5' }, basura: { on: true } } }),
     { name: 'Noche', mode: null, sleep: null, zones: { '1:2': { on: true, setpoint: 21.5 } } });
@@ -81,8 +82,77 @@ test('validación de escenas', () => {
 test('validación de horarios', () => {
   assert.throws(() => validateSchedule({ name: 'x', time: '25:00', days: [0], sceneId: 1 }));
   assert.throws(() => validateSchedule({ name: 'x', time: '07:00', days: [], sceneId: 1 }));
+  // Formato antiguo (solo escena): se convierte en acción de tipo escena.
   assert.deepEqual(validateSchedule({ name: 'Mañana', time: '07:30', days: [4, 0, 0, 9], sceneId: '2' }),
-    { name: 'Mañana', time: '07:30', days: [0, 4], sceneId: 2, enabled: true });
+    { name: 'Mañana', time: '07:30', days: [0, 4], date: null, action: { type: 'scene', sceneId: 2 }, end: null, enabled: true });
+});
+
+test('rutina con acción propia: modo, habitaciones, temperatura y franja con apagado al final', () => {
+  const sch = validateSchedule({
+    name: 'Calentar dormitorios', time: '07:00', days: [0, 1, 2, 3, 4],
+    action: { type: 'custom', mode: 3, sleep: null, zones: { '1:2': { on: true, setpoint: 21 }, '*': { on: false } } },
+    end: { time: '09:00', then: 'off' },
+  });
+  assert.equal(sch.action.mode, 3);
+  assert.deepEqual(sch.action.zones['*'], { on: false, setpoint: null });
+  assert.deepEqual(sch.end, { time: '09:00', then: 'off', sceneId: null });
+  assert.throws(() => validateSchedule({ ...sch, end: { time: '07:00' } }), /distinta/);
+  assert.throws(() => validateSchedule({ ...sch, action: { type: 'custom', zones: {} } }), /No cambia nada/);
+  // Al final se apagan solo las habitaciones que se encendieron.
+  assert.deepEqual(endOffCommands(sch.action, zones), [{ systemID: 1, zoneID: 2, on: 0 }]);
+});
+
+test('una fecha concreta sustituye a los días de la semana', () => {
+  const sch = validateSchedule({ name: 'Nochebuena', time: '18:00', date: '2026-12-24', action: { type: 'scene', sceneId: 1 } });
+  assert.deepEqual(sch.days, []);
+  assert.equal(dueEvent(sch, new Date(2026, 11, 24, 18, 0), null), 'start');
+  assert.equal(dueEvent(sch, new Date(2026, 11, 31, 18, 0), null), null);
+  assert.throws(() => validateSchedule({ ...sch, date: '2026-13-01' }), /Fecha/);
+});
+
+test('franja que cruza la medianoche: el fin cae al día siguiente', () => {
+  const sch = { enabled: true, time: '23:00', days: [4], end: { time: '07:00', then: 'off' } }; // viernes
+  const friday = new Date(2026, 10, 20, 23, 0);
+  const saturday = new Date(2026, 10, 21, 7, 0);
+  assert.equal(dueEvent(sch, friday, null), 'start');
+  assert.equal(dueEvent(sch, saturday, null), 'end');
+  assert.equal(dueEvent(sch, saturday, `${minuteStamp(saturday)}#fin`), null);
+  assert.equal(dueEvent(sch, new Date(2026, 10, 20, 7, 0), null), null); // el viernes a las 7 no hay fin: empezó el jueves no
+  assert.deepEqual(nextRun(sch, new Date(2026, 10, 20, 23, 30)), { at: '2026-11-21 07:00', kind: 'end' });
+});
+
+test('pausa de vacaciones hasta el día indicado, incluido', () => {
+  assert.equal(isPaused('2026-12-10', new Date(2026, 11, 10, 23, 59)), true);
+  assert.equal(isPaused('2026-12-10', new Date(2026, 11, 11, 0, 0)), false);
+  assert.equal(isPaused('', new Date()), false);
+});
+
+test('al cambiar de modo en la escena, la consigna se ajusta a los límites del modo nuevo', () => {
+  // El salón está en calor; en frío su mínimo es 18°: una escena de frío a 16° se queda en 18°.
+  const cmds = sceneCommands({ mode: 2, zones: { '1:1': { on: true, setpoint: 16 } } }, zones);
+  assert.deepEqual(cmds[1], { systemID: 1, zoneID: 1, setpoint: 18, on: 1 });
+  assert.equal(limitsForTarget(salon, 3).min, 15);
+});
+
+test('buscador de localidades: España primero y municipio, provincia, comunidad y país bien relacionados', () => {
+  const raw = [
+    { name: 'Murcia', admin1: 'Bisayas Occidentales', country: 'Filipinas', country_code: 'PH', feature_code: 'PPL', population: 9000, latitude: 10.6, longitude: 123 },
+    { name: 'Murcia', admin2: 'Provincia de Murcia', admin1: 'Región de Murcia', country: 'España', country_code: 'ES', feature_code: 'PPLA', population: 450000, latitude: 37.987, longitude: -1.13 },
+    { name: 'Alcantarilla', admin2: 'Provincia de Murcia', admin1: 'Región de Murcia', country: 'España', country_code: 'ES', feature_code: 'PPLA3', population: 42000, latitude: 37.97, longitude: -1.21 },
+    { name: 'Murcia', admin1: 'Región de Murcia', country: 'España', country_code: 'ES', feature_code: 'ADM1', latitude: 38, longitude: -1.5 },
+  ];
+  const out = placeResults(raw, 'murcia');
+  assert.deepEqual(out[0], { name: 'Murcia', region: 'Región de Murcia, España', lat: 37.987, lon: -1.13 });
+  assert.equal(out[1].region, 'Murcia, Región de Murcia, España');
+  assert.equal(out.at(-1).region, 'Bisayas Occidentales, Filipinas');
+  assert.equal(out.length, 3); // la comunidad autónoma (ADM1) no es una localidad
+});
+
+test('las rutinas por temperatura aceptan una acción propia y el formato antiguo', () => {
+  const base = { name: 'Frío', zone: '1:1', op: 'below', value: 19 };
+  assert.deepEqual(validateRule({ ...base, sceneId: 3 }).action, { type: 'scene', sceneId: 3 });
+  assert.equal(validateRule({ ...base, action: { type: 'custom', mode: 3, zones: { '1:1': { on: true, setpoint: 21 } } } }).action.mode, 3);
+  assert.deepEqual(scenesUsedBy({ action: { type: 'custom' }, end: { then: 'scene', sceneId: 4 } }), [4]);
 });
 
 test('un horario salta una sola vez en su minuto y su día', () => {

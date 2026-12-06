@@ -51,6 +51,8 @@ const ICON = {
 // ---- Red ----
 
 async function api(path, { method = 'GET', body } = {}) {
+  // Toda orden va como JSON: el servidor rechaza lo demás (protección contra webs ajenas).
+  if (method !== 'GET' && body === undefined) body = {};
   const res = await fetch(`/api/${path}`, {
     method,
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
@@ -106,7 +108,7 @@ async function poll() {
 }
 
 async function loadLists() {
-  [S.scenes, S.schedules, S.rules, S.log] = await Promise.all([api('scenes'), api('schedules'), api('rules'), api('log')]);
+  [S.scenes, S.schedules, S.rules, S.log, S.pause] = await Promise.all([api('scenes'), api('schedules'), api('rules'), api('log'), api('pause')]);
 }
 
 async function loadExtras() {
@@ -293,19 +295,57 @@ function offlineNotice(empty) {
     </div>`;
 }
 
-function sceneSummary(s) {
+// ---- Resumen en llano de lo que hace una escena o rutina ----
+
+const p2 = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+const dmy = (s) => s.split('-').reverse().join('/');
+const listText = (arr) => (arr.length <= 1 ? arr.join('') : `${arr.slice(0, -1).join(', ')} y ${arr.at(-1)}`);
+
+function actionSummary(b) {
   const parts = [];
-  if (s.mode != null) parts.push(`modo ${MODE[s.mode]?.name.toLowerCase() ?? s.mode}`);
-  const rules = Object.entries(s.zones ?? {});
-  if (rules.some(([k]) => k === '*')) {
-    const r = s.zones['*'];
+  if (b?.mode != null) parts.push(`Modo ${MODE[b.mode]?.name.toLowerCase() ?? b.mode}`);
+  const zs = zones();
+  const rf = (k) => b?.zones?.[k] ?? b?.zones?.['*'];
+  if (!zs.length && b?.zones?.['*']) {
+    const r = b.zones['*'];
     parts.push(`todas las habitaciones${r.on == null ? '' : r.on ? ' encendidas' : ' apagadas'}${r.setpoint != null ? ` a ${fmt(r.setpoint)}°` : ''}`);
-  } else if (rules.length) {
-    const names = rules.map(([k]) => zones().find((z) => z.key === k)?.name).filter(Boolean);
-    parts.push(names.length <= 3 ? names.join(', ') : `${names.length} habitaciones`);
+  } else {
+    const on = [], off = [], temp = [];
+    for (const z of zs) {
+      const r = rf(z.key);
+      if (!r) continue;
+      const sp = r.setpoint != null ? ` a ${fmt(r.setpoint)}°` : '';
+      if (r.on === false) off.push({ name: z.name, sp: '' });
+      else if (r.on === true) on.push({ name: z.name, sp });
+      else if (sp) temp.push({ name: z.name, sp });
+    }
+    const all = (arr) => arr.length === zs.length && zs.length > 1;
+    const same = (arr) => new Set(arr.map((x) => x.sp)).size === 1;
+    const txt = (arr) => listText(arr.map((x) => `${x.name}${x.sp}`));
+    if (on.length) parts.push(all(on) && same(on) ? `Enciende todas${on[0].sp}` : `Enciende ${txt(on)}`);
+    if (temp.length) parts.push(all(temp) && same(temp) ? `Todas${temp[0].sp}` : `Temperatura: ${txt(temp)}`);
+    if (off.length) parts.push(all(off) ? 'Apaga todas' : `Apaga ${txt(off)}`);
   }
-  if (s.sleep != null) parts.push(s.sleep ? `se apagan solas a los ${s.sleep} min` : 'sin apagado automático');
-  return parts.join(' · ') || 'Sin cambios';
+  if (b?.sleep != null) parts.push(b.sleep ? `se apagan solas a los ${b.sleep} min` : 'sin apagado automático');
+  return parts.join(' · ') || 'Todavía no cambia nada';
+}
+
+const sceneSummary = (s) => actionSummary(s);
+
+function routineActionText(item) {
+  const a = item.action ?? { type: 'scene', sceneId: item.sceneId };
+  if (a.type === 'scene') return `Escena «${S.scenes.find((s) => s.id === a.sceneId)?.name ?? 'borrada'}»`;
+  return actionSummary(a);
+}
+
+function nextText(next) {
+  if (!next) return '';
+  const [day, hm] = next.at.split(' ');
+  const today = ymd(new Date());
+  const tomorrow = ymd(new Date(Date.now() + 86400e3));
+  const when = day === today ? 'hoy' : day === tomorrow ? 'mañana' : `el ${DAY_NAMES[(new Date(`${day}T12:00`).getDay() + 6) % 7].toLowerCase()} ${dmy(day).slice(0, 5)}`;
+  return `${next.kind === 'end' ? 'Termina' : 'Próxima'}: ${when} a las ${hm}`;
 }
 
 function viewEscenas() {
@@ -324,44 +364,54 @@ function viewEscenas() {
 }
 
 function viewRutinas() {
-  const sceneName = (id) => S.scenes.find((s) => s.id === id)?.name ?? 'Escena borrada';
   const zoneName = (key) => zones().find((z) => z.key === key)?.name ?? 'Habitación desconocida';
   const days = (d) => (d.length === 7 ? 'Todos los días' : d.length === 5 && d.every((x) => x < 5) ? 'De lunes a viernes' : d.length === 2 && d.includes(5) && d.includes(6) ? 'Fines de semana' : d.map((x) => DAYS[x]).join(' '));
-  const ruleText = (r) => `Si ${zoneName(r.zone)} ${r.op === 'below' ? 'baja de' : 'sube de'} ${fmt(r.value)}°${r.from ? `, entre las ${r.from} y las ${r.to}` : ''}: ${sceneName(r.sceneId)}`;
+  const whenText = (h) => (h.date ? `El ${dmy(h.date)}` : days(h.days));
+  const range = (h) => `${h.time}${h.end ? `–${h.end.time}` : ''}`;
+  const ruleText = (r) => `Si ${zoneName(r.zone)} ${r.op === 'below' ? 'baja de' : 'sube de'} ${fmt(r.value)}°${r.from ? `, entre las ${r.from} y las ${r.to}` : ''}: ${routineActionText(r)}`;
+  const past = (h) => h.date && !h.next;
 
-  const head = `<div class="page-head"><div><h1>Rutinas</h1><p class="muted small">Se ejecutan solas, aunque el móvil esté apagado.</p></div></div>
+  const pause = S.pause?.paused
+    ? `<div class="notice"><p><strong>Rutinas en pausa hasta el ${esc(dmy(S.pause.until))}, incluido.</strong> Mientras tanto no se ejecuta ninguna.</p>
+        <div><button class="btn tonal" data-act="pause-off">Reanudar ya</button></div></div>`
+    : `<div class="row"><span class="muted small">¿Te vas de viaje? Pausa todas las rutinas hasta tu vuelta.</span><button class="btn ghost" data-act="pause-open">Pausar</button></div>`;
+
+  const head = `<div class="page-head"><div><h1>Rutinas</h1><p class="muted small">Se ejecutan solas, aunque el móvil esté apagado.</p></div>
+      <button class="btn primary" data-act="edit-schedule">${ICON.plus}<span>Nueva</span></button></div>
+    ${pause}
     <div class="segmented" role="group" aria-label="Forma de ver las rutinas">
       <button data-act="routine-view" data-v="lista" aria-pressed="${S.routineView === 'lista'}">Lista</button>
       <button data-act="routine-view" data-v="semana" aria-pressed="${S.routineView === 'semana'}">Semana</button>
     </div>`;
 
   if (S.routineView === 'semana') {
-    const sorted = [...S.schedules].sort((a, b) => a.time.localeCompare(b.time));
+    const sorted = S.schedules.filter((h) => !h.date).sort((a, b) => a.time.localeCompare(b.time));
     return `${head}
       <div class="week">
         ${DAY_NAMES.map((name, i) => {
           const items = sorted.filter((h) => h.days.includes(i));
           return `<div class="week-day"><div class="week-name">${name}</div>
-            <div class="week-items">${items.map((h) => `<button class="week-item ${h.enabled ? '' : 'is-off'}" data-act="edit-schedule" data-id="${h.id}" aria-label="${esc(`${h.time} ${h.name}${h.enabled ? '' : ' (desactivada)'}`)}"><strong>${esc(h.time)}</strong><span>${esc(sceneName(h.sceneId))}</span></button>`).join('') || '<span class="muted small">Nada programado</span>'}</div></div>`;
+            <div class="week-items">${items.map((h) => `<button class="week-item ${h.enabled ? '' : 'is-off'}" data-act="edit-schedule" data-id="${h.id}" aria-label="${esc(`${range(h)} ${h.name}${h.enabled ? '' : ' (desactivada)'}`)}"><strong>${esc(range(h))}</strong><span>${esc(h.name)}</span></button>`).join('') || '<span class="muted small">Nada programado</span>'}</div></div>`;
         }).join('')}
       </div>
-      <p class="muted small hint">Las rutinas desactivadas se ven atenuadas. Las de temperatura no tienen día fijo y están en la lista.</p>`;
+      <p class="muted small hint">Las rutinas desactivadas se ven atenuadas. Las de un día concreto y las de temperatura están en la lista.</p>`;
   }
 
   return `${head}
-    <div class="section-head"><h2>A una hora</h2><button class="btn tonal" data-act="edit-schedule" ${S.scenes.length ? '' : 'disabled'}>${ICON.plus}<span>Añadir</span></button></div>
+    <div class="section-head"><h2>A una hora</h2><button class="btn tonal" data-act="edit-schedule">${ICON.plus}<span>Añadir</span></button></div>
     <div class="list">
       ${S.schedules.map((h) => `
-        <div class="item ${h.enabled ? '' : 'is-off'}">
+        <div class="item ${h.enabled && !past(h) ? '' : 'is-off'}">
           <button class="item-main" data-act="edit-schedule" data-id="${h.id}" aria-label="Editar ${esc(h.name)}">
-            <span class="item-title"><span class="time">${esc(h.time)}</span> ${esc(h.name)}</span>
-            <span class="muted small">${esc(sceneName(h.sceneId))} · ${esc(days(h.days))}</span>
+            <span class="item-title"><span class="time">${esc(range(h))}</span> ${esc(h.name)}</span>
+            <span class="muted small">${esc(whenText(h))} · ${esc(routineActionText(h))}${h.end ? ` · al terminar, ${h.end.then === 'scene' ? `escena «${esc(S.scenes.find((s) => s.id === h.end.sceneId)?.name ?? 'borrada')}»` : 'apaga lo que encendió'}` : ''}</span>
+            ${h.enabled ? `<span class="small next">${past(h) ? 'Ya pasó' : esc(nextText(h.next))}</span>` : ''}
           </button>
           ${toggle('toggle-schedule', `data-id="${h.id}"`, h.enabled, `Activar ${h.name}`)}
-        </div>`).join('') || '<div class="empty">Por ejemplo: «Confort» a las 7:00 de lunes a viernes.</div>'}
+        </div>`).join('') || '<div class="empty">Por ejemplo: encender los dormitorios a 21° en calor de 7:00 a 9:00, de lunes a viernes.</div>'}
     </div>
 
-    <div class="section-head"><h2>Según la temperatura</h2><button class="btn tonal" data-act="edit-rule" ${S.scenes.length ? '' : 'disabled'}>${ICON.plus}<span>Añadir</span></button></div>
+    <div class="section-head"><h2>Según la temperatura</h2><button class="btn tonal" data-act="edit-rule">${ICON.plus}<span>Añadir</span></button></div>
     <div class="list">
       ${S.rules.map((r) => `
         <div class="item ${r.enabled ? '' : 'is-off'}">
@@ -369,7 +419,7 @@ function viewRutinas() {
             <span class="item-title">${esc(r.name)}</span><span class="muted small">${esc(ruleText(r))}</span>
           </button>
           ${toggle('toggle-rule', `data-id="${r.id}"`, r.enabled, `Activar ${r.name}`)}
-        </div>`).join('') || '<div class="empty">Por ejemplo: si el salón baja de 19°, aplicar «Confort».</div>'}
+        </div>`).join('') || '<div class="empty">Por ejemplo: si el salón baja de 19°, encenderlo en calor a 21°.</div>'}
     </div>
     <p class="muted small hint">Saltan cuando la habitación cruza esa temperatura, como mucho una vez cada 30 minutos.</p>
 
@@ -442,7 +492,7 @@ function viewAjustes() {
 
     <div class="section-head"><h2>Acerca de</h2></div>
     <div class="card small muted">
-      <p>Céfiro es un proyecto independiente y de código abierto. No está afiliado a Airzone ni cuenta con su respaldo; «Airzone» es una marca de su propietario y se cita solo para indicar compatibilidad.</p>
+      <p>Céfiro es un proyecto independiente y de código abierto. No está afiliado a Airzone; «Airzone» es una marca de su propietario y se cita solo para indicar compatibilidad.</p>
       <p>Para controlar la climatización habla únicamente con la API local de tu máquina.</p>
     </div>`;
 }
@@ -592,51 +642,155 @@ function bulkPanel() {
     </form>`);
 }
 
-function scenePanel(id) {
-  const s = S.scenes.find((x) => x.id === id) ?? { name: '', mode: null, sleep: null, zones: {} };
+// ---- Editor de lo que hace una escena o una rutina ----
+
+const SLEEP_OPTS = [['', 'No cambiar'], [0, 'Nunca'], [30, '30 min'], [60, '60 min'], [90, '90 min']];
+
+function chipGroup(group, options, current, label) {
+  const cur = String(current ?? '');
+  return `<div class="chips" data-group="${esc(group)}" role="group"${label ? ` aria-label="${esc(label)}"` : ''}>${options.map(([v, text, cls, disabled]) =>
+    `<button type="button" class="chip ${cls ?? ''}" data-act="pick" data-v="${esc(String(v ?? ''))}" aria-pressed="${String(String(v ?? '') === cur)}"${disabled ? ' disabled' : ''}>${esc(text)}</button>`).join('')}</div>`;
+}
+
+function zoneRow(z, rule) {
+  const on = rule?.on == null ? '' : rule.on ? '1' : '0';
+  return `<div class="zone-act" data-zone-row="${esc(z.key)}" data-on="${on}">
+      <div class="zone-act-head"><strong>${esc(z.name)}</strong><span class="muted small">Ahora ${fmt(z.temp)}° · ${z.on ? 'encendida' : 'apagada'}</span></div>
+      ${chipGroup(`on:${z.key}`, [['', 'No tocar'], ['1', 'Encender'], ['0', 'Apagar']], on, `Qué hacer en ${z.name}`)}
+      <div class="mini" data-sp-row>
+        <span class="muted small">Temperatura</span>
+        <button type="button" class="round" data-act="sp-step" data-key="${esc(z.key)}" data-d="-1" aria-label="Bajar temperatura de ${esc(z.name)}">−</button>
+        <input class="sp" name="sp:${esc(z.key)}" inputmode="decimal" placeholder="igual" value="${rule?.setpoint ?? ''}" aria-label="Temperatura de ${esc(z.name)} en grados">
+        <button type="button" class="round" data-act="sp-step" data-key="${esc(z.key)}" data-d="1" aria-label="Subir temperatura de ${esc(z.name)}">+</button>
+        <button type="button" class="btn ghost" data-act="sp-clear" data-key="${esc(z.key)}">No cambiarla</button>
+      </div>
+    </div>`;
+}
+
+function actionEditor(body = {}) {
   const zs = zones();
   const master = zs.find((z) => z.isMaster) ?? zs[0];
-  const ruleFor = (key) => s.zones[key] ?? s.zones['*'] ?? { on: null, setpoint: null };
+  const ruleFor = (k) => body.zones?.[k] ?? body.zones?.['*'] ?? null;
+  if (!zs.length) return '<p class="notice">No hay conexión con la máquina, así que no puedo mostrar las habitaciones. Vuelve a intentarlo cuando Céfiro esté conectado.</p>';
+  return `
+    <div class="field"><div class="label">Modo de la casa</div>
+      ${chipGroup('mode', [['', 'No cambiar'], ...(master?.modes ?? []).map((m) => [m, MODE[m]?.name ?? `Modo ${m}`, MODE[m]?.cls])], body.mode, 'Modo de la casa')}
+      <p class="muted small">El modo es el mismo para toda la casa (calor, frío…): lo marca el termostato principal.</p></div>
+    <div class="field"><div class="label">Habitaciones</div>
+      <div class="chips">
+        <button type="button" class="btn tonal sm" data-act="all-zones" data-v="1">Encender todas</button>
+        <button type="button" class="btn tonal sm" data-act="all-zones" data-v="0">Apagar todas</button>
+        <button type="button" class="btn ghost sm" data-act="all-zones" data-v="">No tocar ninguna</button>
+      </div>
+      <div class="mini"><span class="muted small">Misma temperatura en todas las que no se apagan:</span>
+        <input class="sp" id="sp-all" inputmode="decimal" placeholder="°C" aria-label="Temperatura para todas">
+        <button type="button" class="btn tonal sm" data-act="sp-all">Poner</button></div>
+      ${zs.map((z) => zoneRow(z, ruleFor(z.key))).join('')}
+      <p class="muted small">«No tocar» deja la habitación como esté. Si eliges temperatura sin encender, solo cambia la consigna.</p>
+    </div>
+    <div class="field"><div class="label">Apagarse solas al cabo de</div>
+      ${chipGroup('sleep', SLEEP_OPTS, body.sleep, 'Apagado automático')}
+      <p class="muted small">Se aplica a las habitaciones que la escena enciende o ajusta.</p></div>
+    <div class="summary" id="act-summary" aria-live="polite">${esc(actionSummary(body))}</div>`;
+}
+
+function readActionBody(form) {
+  const g = (n) => form.querySelector(`[data-group="${n}"] [aria-pressed="true"]`)?.dataset.v ?? '';
+  const num = (v) => (v === '' || v == null ? null : Number(String(v).replace(',', '.')));
+  const out = {};
+  for (const z of zones()) {
+    const on = g(`on:${z.key}`);
+    const raw = form.querySelector(`[name="sp:${z.key}"]`)?.value ?? '';
+    const sp = on === '0' ? null : num(raw.trim());
+    if (on !== '' || sp != null) out[z.key] = { on: on === '' ? null : on === '1', setpoint: Number.isFinite(sp) ? sp : null };
+  }
+  return { mode: num(g('mode')), sleep: num(g('sleep')), zones: out };
+}
+
+// Muestra u oculta partes del formulario según lo elegido, y actualiza el resumen.
+function syncForm(form) {
+  if (!form) return;
+  const g = (n) => form.querySelector(`[data-group="${n}"] [aria-pressed="true"]`)?.dataset.v;
+  for (const el of form.querySelectorAll('[data-when]')) el.hidden = el.dataset.when !== g('when');
+  for (const el of form.querySelectorAll('[data-src]')) el.hidden = el.dataset.src !== g('src');
+  const endOpts = form.querySelector('[data-end-opts]');
+  if (endOpts) endOpts.hidden = !form.elements.endTime?.value;
+  if (form.elements.endScene) form.elements.endScene.hidden = g('endThen') !== 'scene';
+  for (const row of form.querySelectorAll('[data-zone-row]')) row.dataset.on = g(`on:${row.dataset.zoneRow}`) ?? '';
+  const sum = form.querySelector('#act-summary');
+  if (sum) sum.textContent = actionSummary(readActionBody(form));
+}
+
+const sceneOptions = (selected) => S.scenes.map((s) => `<option value="${s.id}" ${s.id === selected ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+
+// Bloque «¿Qué hace?»: acción propia o escena guardada.
+function whatBlock(action, title) {
+  const a = action ?? { type: 'custom', mode: null, sleep: null, zones: {} };
+  const useScene = a.type === 'scene';
+  return `<div class="field"><div class="label">${esc(title)}</div>
+      ${chipGroup('src', [['custom', 'Elegirlo aquí'], ['scene', 'Usar una escena guardada', '', !S.scenes.length]], useScene ? 'scene' : 'custom', title)}
+      <div data-src="scene" ${useScene ? '' : 'hidden'}><select name="sceneId" aria-label="Escena">${sceneOptions(a.sceneId)}</select></div>
+    </div>
+    <div data-src="custom" class="field" ${useScene ? 'hidden' : ''}>${actionEditor(useScene ? {} : a)}</div>`;
+}
+
+function readWhat(form, fd) {
+  const src = form.querySelector('[data-group="src"] [aria-pressed="true"]')?.dataset.v;
+  return src === 'scene' ? { type: 'scene', sceneId: Number(fd.get('sceneId')) } : { type: 'custom', ...readActionBody(form) };
+}
+
+const foot = (id, kind, extra = '') => `<div class="dlg-foot">${id ? `<button type="button" class="btn danger" data-act="delete-${kind}" data-id="${id}">Borrar</button>` : '<span></span>'}${extra}<button class="btn primary">Guardar</button></div>`;
+
+function scenePanel(id) {
+  const s = S.scenes.find((x) => x.id === id) ?? { name: '', mode: null, sleep: null, zones: {} };
   openPanel(`${panelHead(id ? 'Editar escena' : 'Nueva escena')}
     <form class="field" data-form="scene" data-id="${id ?? ''}">
       <div class="field"><label for="sc-name">Nombre</label><input id="sc-name" name="name" type="text" maxlength="40" required placeholder="Por ejemplo, Tarde en casa" value="${esc(s.name)}"></div>
-      <div class="field"><div class="label">Qué hace en cada habitación</div>
-        ${zs.map((z) => { const r = ruleFor(z.key); return `
-          <div class="zone-rule"><span>${esc(z.name)}</span>
-            <select name="on:${z.key}" aria-label="Qué hacer en ${esc(z.name)}"><option value="">No tocar</option><option value="1" ${r.on === true ? 'selected' : ''}>Encender</option><option value="0" ${r.on === false ? 'selected' : ''}>Apagar</option></select>
-            <input name="sp:${z.key}" type="number" inputmode="decimal" min="${z.min}" max="${z.max}" step="${z.step}" placeholder="°C" value="${r.setpoint ?? ''}" aria-label="Temperatura de ${esc(z.name)}">
-          </div>`; }).join('')}
-        <p class="muted small">Deja la temperatura vacía si no quieres cambiarla.</p>
-      </div>
-      <div class="two">
-        <div class="field"><label for="sc-mode">Modo de la casa</label>
-          <select id="sc-mode" name="mode"><option value="">No cambiar</option>${(master?.modes ?? []).map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${esc(MODE[m]?.name ?? m)}</option>`).join('')}</select></div>
-        <div class="field"><label for="sc-sleep">Apagar solas</label>
-          <select id="sc-sleep" name="sleep"><option value="">No cambiar</option>${[30, 60, 90].map((v) => `<option value="${v}" ${s.sleep === v ? 'selected' : ''}>A los ${v} min</option>`).join('')}<option value="0" ${s.sleep === 0 ? 'selected' : ''}>Nunca</option></select></div>
-      </div>
-      ${panelFoot(id, 'scene')}
+      ${actionEditor(s)}
+      ${foot(id, 'scene', id ? `<button type="button" class="btn tonal" data-act="run-scene" data-id="${id}">${ICON.play}<span>Probar</span></button>` : '')}
     </form>`);
+  syncForm(dlg.querySelector('form'));
 }
 
 function schedulePanel(id) {
-  const h = S.schedules.find((x) => x.id === id) ?? { name: '', time: '07:00', days: [0, 1, 2, 3, 4], sceneId: S.scenes[0]?.id, enabled: true };
+  const today = ymd(new Date());
+  const h = S.schedules.find((x) => x.id === id)
+    ?? { name: '', time: '07:00', days: [0, 1, 2, 3, 4], date: null, action: null, end: null, enabled: true };
+  const action = h.action ?? (h.sceneId != null ? { type: 'scene', sceneId: h.sceneId } : null);
   openPanel(`${panelHead(id ? 'Editar rutina' : 'Nueva rutina a una hora')}
     <form class="field" data-form="schedule" data-id="${id ?? ''}">
-      <div class="field"><label for="h-name">Nombre</label><input id="h-name" name="name" type="text" maxlength="40" required placeholder="Por ejemplo, Al levantarse" value="${esc(h.name)}"></div>
-      <div class="two">
-        <div class="field"><label for="h-time">A las</label><input id="h-time" name="time" type="time" required value="${esc(h.time)}"></div>
-        <div class="field"><label for="h-scene">Aplicar la escena</label>
-          <select id="h-scene" name="sceneId">${S.scenes.map((s) => `<option value="${s.id}" ${s.id === h.sceneId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="h-name">Nombre</label><input id="h-name" name="name" type="text" maxlength="40" required placeholder="Por ejemplo, Calentar al levantarse" value="${esc(h.name)}"></div>
+      <div class="field"><div class="label">¿Qué días?</div>
+        ${chipGroup('when', [['days', 'Días de la semana'], ['date', 'Un día concreto']], h.date ? 'date' : 'days', 'Qué días')}
+        <div data-when="days" class="field" ${h.date ? 'hidden' : ''}>
+          <div class="chips days">${DAYS.map((d, i) => `<button type="button" class="chip" data-act="press" data-day="${i}" aria-pressed="${h.days.includes(i)}" aria-label="${DAY_NAMES[i]}">${d}</button>`).join('')}</div>
+          <div class="chips">
+            <button type="button" class="btn ghost sm" data-act="days-preset" data-v="0,1,2,3,4">De lunes a viernes</button>
+            <button type="button" class="btn ghost sm" data-act="days-preset" data-v="5,6">Fines de semana</button>
+            <button type="button" class="btn ghost sm" data-act="days-preset" data-v="0,1,2,3,4,5,6">Todos</button>
+          </div>
+        </div>
+        <div data-when="date" ${h.date ? '' : 'hidden'}><input type="date" name="date" value="${esc(h.date ?? today)}" min="${today}" aria-label="Fecha"></div>
       </div>
-      <div class="field"><div class="label">Los días</div>
-        <div class="chips days">${DAYS.map((d, i) => `<button type="button" class="chip" data-act="press" data-day="${i}" aria-pressed="${h.days.includes(i)}" aria-label="${DAY_NAMES[i]}">${d}</button>`).join('')}</div></div>
-      ${panelFoot(id, 'schedule')}
+      <div class="two">
+        <div class="field"><label for="h-time">Empieza a las</label><input id="h-time" name="time" type="time" required value="${esc(h.time)}"></div>
+        <div class="field"><label for="h-end">Termina a las <span class="muted">· opcional</span></label><input id="h-end" name="endTime" type="time" value="${esc(h.end?.time ?? '')}"></div>
+      </div>
+      <div class="field" data-end-opts ${h.end ? '' : 'hidden'}><div class="label">Al terminar</div>
+        ${chipGroup('endThen', [['off', 'Apagar lo que encendió'], ['scene', 'Aplicar una escena', '', !S.scenes.length]], h.end?.then ?? 'off', 'Al terminar')}
+        <select name="endScene" aria-label="Escena al terminar" ${h.end?.then === 'scene' ? '' : 'hidden'}>${sceneOptions(h.end?.sceneId)}</select>
+        <p class="muted small">Si la hora de fin es anterior a la de inicio (de 23:00 a 7:00), termina al día siguiente.</p>
+      </div>
+      ${whatBlock(action, '¿Qué hace al empezar?')}
+      ${foot(id, 'schedule', id ? `<button type="button" class="btn tonal" data-act="test-schedule" data-id="${id}">${ICON.play}<span>Probar</span></button>` : '')}
     </form>`);
+  syncForm(dlg.querySelector('form'));
 }
 
 function rulePanel(id) {
   const zs = zones();
-  const r = S.rules.find((x) => x.id === id) ?? { name: '', zone: zs[0]?.key, op: 'below', value: 19, sceneId: S.scenes[0]?.id, from: null, to: null, enabled: true };
+  const r = S.rules.find((x) => x.id === id) ?? { name: '', zone: zs[0]?.key, op: 'below', value: 19, action: null, from: null, to: null, enabled: true };
+  const action = r.action ?? (r.sceneId != null ? { type: 'scene', sceneId: r.sceneId } : null);
   openPanel(`${panelHead(id ? 'Editar rutina' : 'Nueva rutina por temperatura')}
     <form class="field" data-form="rule" data-id="${id ?? ''}">
       <div class="field"><label for="r-name">Nombre</label><input id="r-name" name="name" type="text" maxlength="40" required placeholder="Por ejemplo, Que no pase frío el salón" value="${esc(r.name)}"></div>
@@ -646,11 +800,21 @@ function rulePanel(id) {
         <select name="op" aria-label="Condición"><option value="below" ${r.op === 'below' ? 'selected' : ''}>baje de</option><option value="above" ${r.op === 'above' ? 'selected' : ''}>suba de</option></select>
         <input name="value" type="number" inputmode="decimal" min="0" max="45" step="0.5" required value="${r.value}" aria-label="Temperatura en grados">
       </div>
-      <div class="field"><label for="r-scene">Aplicar la escena</label>
-        <select id="r-scene" name="sceneId">${S.scenes.map((s) => `<option value="${s.id}" ${s.id === r.sceneId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
       <div class="field"><div class="label">Solo entre estas horas <span class="muted">· opcional</span></div>
         <div class="two"><input name="from" type="time" value="${esc(r.from ?? '')}" aria-label="Desde"><input name="to" type="time" value="${esc(r.to ?? '')}" aria-label="Hasta"></div></div>
-      ${panelFoot(id, 'rule')}
+      ${whatBlock(action, '¿Qué hace entonces?')}
+      ${foot(id, 'rule')}
+    </form>`);
+  syncForm(dlg.querySelector('form'));
+}
+
+function pausePanel() {
+  const d = new Date(Date.now() + 7 * 86400e3);
+  openPanel(`${panelHead('Pausar las rutinas')}
+    <form class="field" data-form="pause">
+      <p class="muted">Ninguna rutina (ni por hora ni por temperatura) se ejecutará hasta el día que elijas, incluido. Al día siguiente vuelven solas.</p>
+      <div class="field"><label for="p-until">Hasta el</label><input id="p-until" name="until" type="date" required min="${ymd(new Date())}" value="${ymd(d)}"></div>
+      <div class="dlg-foot"><span></span><button class="btn primary">Pausar</button></div>
     </form>`);
 }
 
@@ -716,6 +880,44 @@ const actions = {
     const all = chips.every((c) => c.getAttribute('aria-pressed') === 'true');
     for (const c of chips) c.setAttribute('aria-pressed', String(!all));
   },
+  'sp-step'(el) {
+    const z = zones().find((x) => x.key === el.dataset.key);
+    const input = dlg.querySelector(`[name="sp:${el.dataset.key}"]`);
+    if (!z || !input) return;
+    const cur = Number(String(input.value).replace(',', '.'));
+    const base = input.value === '' || !Number.isFinite(cur) ? (z.setpoint ?? 21) : cur + Number(el.dataset.d) * (z.step || 0.5);
+    input.value = String(Math.min(30, Math.max(15, Math.round(base * 10) / 10)));
+  },
+  'sp-clear'(el) { const i = dlg.querySelector(`[name="sp:${el.dataset.key}"]`); if (i) i.value = ''; },
+  'sp-all'() {
+    const v = dlg.querySelector('#sp-all')?.value.trim();
+    if (!v) return;
+    for (const row of dlg.querySelectorAll('[data-zone-row]')) {
+      if (row.dataset.on === '0') continue;
+      const i = row.querySelector('input.sp');
+      if (i) i.value = v.replace(',', '.');
+    }
+  },
+  'all-zones'(el) {
+    for (const group of dlg.querySelectorAll('[data-group^="on:"]')) {
+      for (const c of group.children) c.setAttribute('aria-pressed', String(c.dataset.v === el.dataset.v));
+    }
+  },
+  'days-preset'(el) {
+    const want = el.dataset.v.split(',');
+    for (const b of dlg.querySelectorAll('[data-day]')) b.setAttribute('aria-pressed', String(want.includes(b.dataset.day)));
+  },
+  async 'test-schedule'(el) {
+    el.disabled = true;
+    const st = await guard(() => api(`schedules/${el.dataset.id}/run`, { method: 'POST', body: {} }));
+    el.disabled = false;
+    if (st) { S.state = st; toast('Rutina probada: revisa las habitaciones'); render(); }
+  },
+  'pause-open'() { pausePanel(); },
+  async 'pause-off'() {
+    const p = await guard(() => api('pause', { method: 'POST', body: { until: null } }));
+    if (p) { S.pause = p; toast('Rutinas reanudadas'); await loadLists(); render(); }
+  },
   'delete-scene'(el) { removeItem('scenes', el.dataset.id, '¿Borrar esta escena?'); },
   'delete-schedule'(el) { removeItem('schedules', el.dataset.id, '¿Borrar esta rutina?'); },
   'delete-rule'(el) { removeItem('rules', el.dataset.id, '¿Borrar esta rutina?'); },
@@ -751,7 +953,9 @@ document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el || el.tagName === 'INPUT') return;
   actions[el.dataset.act]?.(el);
+  if (dlg.open) syncForm(dlg.querySelector('form'));
 });
+dlg.addEventListener('input', () => syncForm(dlg.querySelector('form')));
 
 document.addEventListener('change', async (e) => {
   const el = e.target;
@@ -803,25 +1007,33 @@ const forms = {
     if (st) { S.state = st; S.local = {}; closePanel(); toast('Temperatura aplicada'); render(); }
   },
   async scene(fd, form) {
-    const rules = {};
-    for (const z of zones()) {
-      const on = fd.get(`on:${z.key}`), sp = fd.get(`sp:${z.key}`);
-      if (on !== '' || sp !== '') rules[z.key] = { on: on === '' ? null : on === '1', setpoint: sp === '' ? null : Number(sp) };
-    }
-    const num = (v) => (v === '' ? null : Number(v));
-    await saveItem('scenes', form, { name: fd.get('name'), mode: num(fd.get('mode')), sleep: num(fd.get('sleep')), zones: rules });
+    await saveItem('scenes', form, { name: fd.get('name'), ...readActionBody(form) });
   },
   async schedule(fd, form) {
+    const g = (n) => form.querySelector(`[data-group="${n}"] [aria-pressed="true"]`)?.dataset.v;
+    const byDate = g('when') === 'date';
     const days = [...form.querySelectorAll('[data-day][aria-pressed="true"]')].map((b) => Number(b.dataset.day));
+    const endTime = fd.get('endTime');
+    const then = g('endThen') ?? 'off';
     const prev = S.schedules.find((x) => x.id === Number(form.dataset.id));
-    await saveItem('schedules', form, { name: fd.get('name'), time: fd.get('time'), days, sceneId: Number(fd.get('sceneId')), enabled: prev?.enabled ?? true });
+    await saveItem('schedules', form, {
+      name: fd.get('name'), time: fd.get('time'),
+      days: byDate ? [] : days, date: byDate ? fd.get('date') : null,
+      action: readWhat(form, fd),
+      end: endTime ? { time: endTime, then, sceneId: then === 'scene' ? Number(fd.get('endScene')) : null } : null,
+      enabled: prev?.enabled ?? true,
+    });
   },
   async rule(fd, form) {
     const prev = S.rules.find((x) => x.id === Number(form.dataset.id));
     await saveItem('rules', form, {
-      name: fd.get('name'), zone: fd.get('zone'), op: fd.get('op'), value: Number(fd.get('value')), sceneId: Number(fd.get('sceneId')),
+      name: fd.get('name'), zone: fd.get('zone'), op: fd.get('op'), value: Number(fd.get('value')), action: readWhat(form, fd),
       from: fd.get('from') || null, to: fd.get('to') || null, enabled: prev?.enabled ?? true,
     });
+  },
+  async pause(fd) {
+    const p = await guard(() => api('pause', { method: 'POST', body: { until: fd.get('until') } }));
+    if (p) { S.pause = p; closePanel(); toast(`Rutinas en pausa hasta el ${dmy(p.until)}`); await loadLists(); render(); }
   },
 };
 

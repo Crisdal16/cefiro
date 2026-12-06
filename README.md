@@ -4,16 +4,19 @@
 
 Aplicación web propia que permite manejar desde el móvil un sistema de climatización por zonas Airzone, comunicándose únicamente con la **API local** de la máquina. No requiere cuenta en la nube ni pagar suscripción.
 
-> Proyecto independiente, sin afiliación con Airzone ni respaldo de esta. «Airzone» es una marca de su propietario y se menciona solo para señalar la compatibilidad. Su uso corre por tu cuenta y riesgo.
+> Proyecto independiente, sin afiliación con Airzone. «Airzone» es una marca de su propietario y se menciona solo para señalar la compatibilidad. Su uso corre por tu cuenta y riesgo.
 
 ## Funciones
 
 - **Zonas**: muestra la temperatura, la humedad y el estado de cada zona; permite encenderlas y apagarlas, fijar la consigna en pasos de 0,5°, cambiar el modo del sistema y programar el apagado automático (sleep).
 - **Control global**: enciende o apaga todo de una vez, o fija una misma temperatura en todas las habitaciones o únicamente en las que selecciones. También cambia el modo de toda la casa (calor, frío, ventilación, seco o parado).
 - **Escenas**: con un toque dejan varias zonas en el estado que definas (por ejemplo, dormitorios a 21° con apagado automático y el resto apagado). Viene con un «Modo noche» que puedes editar.
-- **Rutinas horarias**: lanzan una escena a una hora y en unos días concretos, con vista de lista y de días de la semana.
-- **Rutinas por temperatura**: lanzan una escena cuando la temperatura de una habitación cae por debajo de un valor o lo supera, con la opción de limitarlas a una franja horaria.
-- Es el servidor quien ejecuta las rutinas, incluso con el móvil apagado.
+- **Escenas y rutinas detalladas**: en cada una eliges el modo de la casa (calor, frío, ventilación, seco o parado) y, habitación por habitación, si se enciende, se apaga o no se toca y a qué temperatura. Incluyen botones para encender o apagar todas, poner la misma temperatura en todas y un resumen en llano de lo que va a pasar. La consigna se ajusta a los límites del modo que se elige.
+- **Rutinas a una hora**: en unos días de la semana o en una fecha concreta. Pueden tener hora de fin (por ejemplo, de 7:00 a 9:00), y al terminar apagan lo que encendieron o aplican otra escena; si la franja cruza la medianoche, el fin cae al día siguiente. Cada rutina hace lo que elijas en ella o usa una escena guardada. Se pueden probar al momento y la lista muestra cuándo será la próxima vez.
+- **Rutinas por temperatura**: actúan cuando una habitación baja o sube de un valor, con la opción de limitarlas a una franja horaria. Tienen medio grado de margen para no dispararse una y otra vez con lecturas que bailan.
+- **Pausa de vacaciones**: detiene todas las rutinas hasta el día que elijas.
+- Es el servidor quien ejecuta las rutinas, incluso con el móvil apagado. Si el equipo estuvo suspendido unos minutos, al despertar ejecuta lo que se haya perdido (hasta 30 minutos).
+- **Conexión que se cura sola**: tolera los fallos sueltos del webserver y, si el router le cambia la IP a la máquina (pasa a menudo al reiniciarlo), la vuelve a encontrar por su MAC en unos segundos. Recuerda los cortes y explica en llano por qué se producen.
 - **Histórico**: registra una muestra cada 5 minutos y traza la gráfica de las últimas 24 horas de cada zona (los datos se guardan 90 días).
 - **Uso de la semana**: indica cuánto tiempo ha funcionado la máquina cada día y, si introduces su potencia y el precio de la luz, estima los kWh y los euros.
 - **Tiempo exterior** (opcional): temperatura de la localidad que elijas, obtenida de [Open-Meteo](https://open-meteo.com).
@@ -34,6 +37,14 @@ npm start
 ```
 
 Entra en `http://localhost:8787`. Desde el móvil, con la misma WiFi, abre `http://IP-DEL-EQUIPO:8787` y elige «Añadir a pantalla de inicio».
+
+### En Windows, como aplicación junto al reloj
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\instalar.ps1
+```
+
+Deja un icono en la bandeja del sistema (junto al reloj), con accesos en el Escritorio y en el menú Inicio, y lo arranca con Windows. Al pulsar el icono se abre Céfiro en su propia ventana. El menú permite reiniciarlo, copiar la dirección para el móvil, ver el estado de la conexión y el registro. El icono avisa si se pierde la conexión con la máquina y reinicia Céfiro si deja de responder.
 
 Si la red tiene un solo Airzone, Céfiro lo localiza por sí mismo. En caso contrario, configúralo en Ajustes o al lanzar el programa:
 
@@ -79,6 +90,10 @@ Con Céfiro en casa, en tu WiFi entras directamente con `http://IP-DEL-EQUIPO:87
 - Como máquina, Céfiro solo admite una IP de red local.
 - Lo único que sale de tu red es la consulta del tiempo exterior, y únicamente si la activas: a Open-Meteo se le envían las coordenadas aproximadas (dos decimales) de la localidad elegida.
 
+- Sin contraseña, Céfiro solo responde a nombres de casa (la IP del equipo, `localhost`, el nombre del equipo, `.local` o Tailscale). Así una web ajena no puede manejarlo mediante *DNS rebinding*.
+- Las órdenes solo se aceptan en JSON y desde el propio Céfiro, lo que frena los envíos falsos desde otras webs (CSRF).
+- Los intentos fallidos de contraseña se cuentan por dirección, con esperas cada vez más largas: un intruso no puede dejar fuera a los de casa.
+
 ## Cómo está hecho
 
 | Archivo | Qué contiene |
@@ -86,7 +101,9 @@ Con Céfiro en casa, en tu WiFi entras directamente con `http://IP-DEL-EQUIPO:87
 | `server/domain.mjs` | Reglas puras: límites de consigna, órdenes, escenas, horarios |
 | `server/airzone.mjs` | Cliente de la API local, cola de órdenes espaciadas, búsqueda en la red |
 | `server/store.mjs` | Datos en SQLite (el módulo integrado de Node) |
-| `server/auth.mjs` | Contraseña (scrypt) y sesiones |
+| `server/auth.mjs` | Contraseña (scrypt), sesiones y protecciones de red |
+| `server/salud.mjs` | Cerebro y memoria de la conexión: cortes, búsqueda por MAC, diagnóstico |
+| `windows/` | Instalador y aplicación de la bandeja de Windows |
 | `server/index.mjs` | Servidor HTTP, API propia, horarios y muestreo |
 | `public/` | La web app: HTML, CSS y JavaScript sin compilar |
 

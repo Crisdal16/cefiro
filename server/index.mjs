@@ -6,11 +6,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Airzone } from './airzone.mjs';
 import { openStore } from './store.mjs';
-import { createAuth, isDirectLocal } from './auth.mjs';
+import { createAuth, isDirectLocal, hostAllowed, writeAllowed, isLoopback, clientAddress } from './auth.mjs';
 import {
   normalizeAll, buildCommands, sceneCommands, validateScene, validateSchedule,
-  parseDeviceHost, parseZoneKey, isDue, minuteStamp, bulkCommands, validateRule, ruleMatches, usageByDay, validatePlace,
+  parseDeviceHost, parseZoneKey, minuteStamp, bulkCommands, validateRule, ruleMatches, usageByDay, validatePlace,
+  dueEvent, nextRun, isPaused, scenesUsedBy, endOffCommands, placeResults,
 } from './domain.mjs';
+import { Salud } from './salud.mjs';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const DATA_DIR = process.env.CEFIRO_DATA ?? path.join(os.homedir(), '.cefiro');
@@ -21,6 +23,8 @@ const SAMPLE_MS = 5 * 60_000;
 const store = openStore(DATA_DIR);
 const auth = createAuth(store);
 const airzone = new Airzone(() => store.get('host'));
+const salud = new Salud({ memoria: JSON.parse(store.get('salud') ?? 'null') });
+const guardarSalud = () => { if (salud.cambiada) { store.set('salud', JSON.stringify(salud.m)); salud.cambiada = false; } };
 
 if (process.env.AIRZONE_HOST && !store.get('host')) {
   const host = parseDeviceHost(process.env.AIRZONE_HOST);
@@ -49,13 +53,22 @@ let refreshing = null;
 function refresh() {
   refreshing ??= (async () => {
     try {
-      const { hvac, systems, webserver } = await airzone.readAll();
-      if (cache.since) store.log('máquina', 'La máquina vuelve a responder');
+      // El webserver es frágil: un fallo suelto se reintenta una vez antes de contarlo.
+      const leer = () => airzone.readAll();
+      const { hvac, systems, webserver } = await leer().catch(() => new Promise((r) => setTimeout(r, 600)).then(leer));
+      const corte = salud.exito({ host: store.get('host'), mac: webserver?.mac });
+      if (corte != null) store.log('máquina', `La máquina vuelve a responder (sin conexión ${Math.max(1, Math.round(corte / 1000))} s)`);
       Object.assign(cache, { ts: Date.now(), zones: normalizeAll(hvac), systems, webserver, error: null, since: null });
     } catch (err) {
-      if (!cache.since) { cache.since = Date.now(); store.log('máquina', `Sin respuesta: ${err.message}`); }
-      cache.error = err.message;
+      const host = store.get('host');
+      const { mostrar, buscar } = salud.fallo(err.message, host);
+      if (mostrar) {
+        if (!cache.since) { cache.since = salud.desde; store.log('máquina', `Sin respuesta: ${err.message}`); }
+        cache.error = err.message;
+      }
+      if (buscar) await buscarMaquina(host);
     } finally {
+      guardarSalud();
       refreshing = null;
     }
     return cache;
@@ -63,20 +76,42 @@ function refresh() {
   return refreshing;
 }
 
+// Si la máquina no aparece donde estaba, se busca en la red: el router puede haberle dado otra IP.
+async function buscarMaquina(anterior) {
+  try {
+    // Primero por su MAC (instantáneo); si no, recorriendo la red (unos segundos).
+    const rapida = salud.m.mac ? await airzone.findByMac(salud.m.mac) : null;
+    let elegida = rapida ?? salud.elegir(await airzone.discover());
+    // El barrido deja la tabla ARP al día: si el webserver tardó en contestar, ahora sí se le encuentra.
+    if (!elegida && salud.m.mac) elegida = await airzone.findByMac(salud.m.mac);
+    if (elegida && elegida.host !== anterior) {
+      store.set('host', elegida.host);
+      salud.ipCambiada(anterior, elegida.host);
+      store.log('máquina', `La máquina ha cambiado de IP: ${anterior ?? 'ninguna'} → ${elegida.host}. Céfiro se ha reconectado solo.`);
+    }
+  } catch (err) {
+    console.error('Búsqueda de la máquina:', err.message);
+  }
+}
+
 async function send(commands, source, label) {
-  for (const cmd of commands) await airzone.write(cmd);
+  for (const [i, cmd] of commands.entries()) {
+    await airzone.write(cmd);
+    // El modo tarda en llegar de la zona maestra al resto: si detrás van consignas, se espera.
+    if (cmd.mode != null && i < commands.length - 1) await new Promise((r) => setTimeout(r, 1500));
+  }
   store.log(source, label);
   // El cambio de modo tarda un poco más en propagarse de la zona maestra a las demás.
   await new Promise((r) => setTimeout(r, commands.some((c) => c.mode != null) ? 1500 : 350));
   await refresh();
 }
 
-async function runScene(scene, source) {
+async function runScene(scene, source, label = `Escena «${scene.name}»`) {
   await refresh();
   if (cache.error) throw new Error(cache.error);
   const commands = sceneCommands(scene, cache.zones);
   if (!commands.length) throw new Error('La escena no afecta a ninguna zona de esta instalación');
-  await send(commands, source, `Escena «${scene.name}»`);
+  await send(commands, source, label);
 }
 
 function publicState() {
@@ -124,14 +159,59 @@ function usageSummary() {
 
 // ---- Tareas periódicas ----
 
+// Las rutinas antiguas solo tenían sceneId.
+const actionOf = (item) => item.action ?? { type: 'scene', sceneId: item.sceneId };
+
+// Ejecuta lo que manda una rutina: una escena guardada o su acción propia.
+async function runAction(action, source, label) {
+  if (action.type === 'scene') {
+    const scene = store.scenes.get(action.sceneId);
+    if (!scene) throw new Error('la escena ya no existe');
+    return runScene(scene, source, label ? `${label}: escena «${scene.name}»` : undefined);
+  }
+  await runScene({ name: label, mode: action.mode, sleep: action.sleep, zones: action.zones }, source, label);
+}
+
+// Al terminar una franja: apagar lo que la rutina encendió, o aplicar otra escena.
+async function runEnd(sch, source) {
+  if (sch.end.then === 'scene') return runAction({ type: 'scene', sceneId: sch.end.sceneId }, source, `«${sch.name}» (fin)`);
+  const action = actionOf(sch);
+  const body = action.type === 'scene' ? store.scenes.get(action.sceneId) : action;
+  if (!body) throw new Error('la escena ya no existe');
+  await refresh();
+  if (cache.error) throw new Error(cache.error);
+  const commands = endOffCommands(body, cache.zones);
+  if (!commands.length) { store.log(source, `«${sch.name}» (fin): no había nada que apagar`); return; }
+  await send(commands, source, `«${sch.name}» (fin): apagadas ${commands.length} habitaciones`);
+}
+
+const pausedNow = () => isPaused(store.get('pausa_hasta'), new Date());
+
+// Se revisan todos los minutos desde la última vuelta (hasta 30): si el equipo estuvo suspendido
+// o muy ocupado, la rutina de las 7:00 se ejecuta igualmente al despertar.
+let lastTick = Date.now() - 60_000;
+const CATCH_UP_MS = 30 * 60_000;
+
 async function tick() {
-  const now = new Date();
+  const nowMs = Date.now();
+  const minutes = [];
+  for (let t = Math.max(lastTick + 60_000, nowMs - CATCH_UP_MS); t <= nowMs; t += 60_000) minutes.push(new Date(t));
+  if (!minutes.length || minuteStamp(minutes.at(-1)) !== minuteStamp(new Date(nowMs))) minutes.push(new Date(nowMs));
+  lastTick = nowMs;
+  for (const now of minutes) await tickAt(now);
+}
+
+async function tickAt(now) {
+  const paused = pausedNow();
   for (const sch of store.schedules.list()) {
-    if (!isDue(sch, now, sch.lastRun)) continue;
-    store.schedules.markRun(sch.id, minuteStamp(now));
-    const scene = store.scenes.get(sch.sceneId);
-    if (!scene) { store.log('horario', `«${sch.name}»: la escena ya no existe`); continue; }
-    try { await runScene(scene, 'horario'); } catch (err) { store.log('horario', `«${sch.name}» falló: ${err.message}`); }
+    const ev = dueEvent(sch, now, sch.lastRun);
+    if (!ev) continue;
+    store.schedules.markRun(sch.id, minuteStamp(now) + (ev === 'end' ? '#fin' : ''));
+    if (paused) { store.log('horario', `«${sch.name}» no se ha ejecutado: rutinas en pausa`); continue; }
+    try {
+      if (ev === 'start') await runAction(actionOf(sch), 'horario', `«${sch.name}»`);
+      else await runEnd(sch, 'horario');
+    } catch (err) { store.log('horario', `«${sch.name}» falló: ${err.message}`); }
   }
 }
 
@@ -147,13 +227,15 @@ async function checkRules() {
     const matches = ruleMatches(rule, zone?.temp, now);
     const prev = ruleState.get(rule.id) ?? { matched: null, fired: 0 };
     const crossed = prev.matched === false && matches;
-    ruleState.set(rule.id, { ...prev, matched: matches });
+    // Margen de medio grado para rearmarse: una lectura que baila en 18,9 / 19,1 no la dispara una y otra vez.
+    const t = zone?.temp;
+    const clearlyOut = t != null && (rule.op === 'below' ? t >= rule.value + 0.5 : t <= rule.value - 0.5);
+    ruleState.set(rule.id, { ...prev, matched: matches ? true : clearlyOut || prev.matched === null ? false : prev.matched });
     if (!crossed || Date.now() - prev.fired < RULE_COOLDOWN_MS) continue;
     ruleState.set(rule.id, { matched: true, fired: Date.now() });
-    const scene = store.scenes.get(rule.sceneId);
-    if (!scene) { store.log('rutina', `«${rule.name}»: la escena ya no existe`); continue; }
+    if (pausedNow()) continue;
     try {
-      await runScene(scene, 'rutina');
+      await runAction(actionOf(rule), 'rutina', `«${rule.name}»`);
       store.log('rutina', `«${rule.name}»: ${zone.name} ${rule.op === 'below' ? 'bajó de' : 'subió de'} ${rule.value}°`);
     } catch (err) { store.log('rutina', `«${rule.name}» falló: ${err.message}`); }
   }
@@ -229,7 +311,7 @@ route('POST', /^\/api\/auth\/setup$/, async (ctx) => {
 route('POST', /^\/api\/auth\/login$/, async (ctx) => {
   const { password } = await readBody(ctx.req);
   let ok;
-  try { ok = auth.checkPassword(password); } catch (err) { throw new HttpError(429, err.message); }
+  try { ok = auth.checkPassword(password, isDirectLocal(ctx.req) ? 'casa' : (ctx.req.headers['cf-connecting-ip'] ?? clientAddress(ctx.req))); } catch (err) { throw new HttpError(429, err.message); }
   if (!ok) throw new HttpError(401, 'Contraseña incorrecta');
   ctx.headers['Set-Cookie'] = auth.startSession(ctx.req);
   return { ok: true };
@@ -278,7 +360,7 @@ route('PUT', /^\/api\/scenes\/(\d+)$/, async (ctx, id) => {
   return { ok: true };
 });
 route('DELETE', /^\/api\/scenes\/(\d+)$/, (ctx, id) => {
-  const used = (list) => list.some((s) => s.sceneId === Number(id));
+  const used = (list) => list.some((s) => scenesUsedBy(s).includes(Number(id)));
   if (used(store.schedules.list()) || used(store.rules.list())) throw new HttpError(409, 'Hay horarios o rutinas que usan esta escena');
   if (!store.scenes.remove(id)) throw new HttpError(404, 'Escena desconocida');
   return { ok: true };
@@ -290,7 +372,26 @@ route('POST', /^\/api\/scenes\/(\d+)\/run$/, async (ctx, id) => {
   return publicState();
 });
 
-route('GET', /^\/api\/schedules$/, () => store.schedules.list());
+route('GET', /^\/api\/schedules$/, () => {
+  const now = new Date();
+  return store.schedules.list().map((s) => ({ ...s, action: actionOf(s), next: nextRun(s, now) }));
+});
+route('POST', /^\/api\/schedules\/(\d+)\/run$/, async (ctx, id) => {
+  const sch = store.schedules.get(id);
+  if (!sch) throw new HttpError(404, 'Rutina desconocida');
+  const { end } = await readBody(ctx.req);
+  if (end && sch.end) await runEnd(sch, 'app');
+  else await runAction(actionOf(sch), 'app', `Prueba de «${sch.name}»`);
+  return publicState();
+});
+route('GET', /^\/api\/pause$/, () => ({ until: store.get('pausa_hasta'), paused: pausedNow() }));
+route('POST', /^\/api\/pause$/, async (ctx) => {
+  const { until } = await readBody(ctx.req);
+  if (until && !/^\d{4}-\d{2}-\d{2}$/.test(String(until))) throw new HttpError(400, 'Fecha no válida');
+  store.set('pausa_hasta', until ? String(until) : '');
+  store.log('ajustes', until ? `Rutinas en pausa hasta el ${String(until).split('-').reverse().join('/')}` : 'Rutinas reanudadas');
+  return { until: store.get('pausa_hasta'), paused: pausedNow() };
+});
 route('POST', /^\/api\/schedules$/, async (ctx) => ({ id: store.schedules.add(checkedSchedule(await readBody(ctx.req))) }));
 route('PUT', /^\/api\/schedules\/(\d+)$/, async (ctx, id) => {
   if (!store.schedules.update(id, checkedSchedule(await readBody(ctx.req)))) throw new HttpError(404, 'Horario desconocido');
@@ -301,7 +402,7 @@ route('DELETE', /^\/api\/schedules\/(\d+)$/, (ctx, id) => {
   return { ok: true };
 });
 
-route('GET', /^\/api\/rules$/, () => store.rules.list());
+route('GET', /^\/api\/rules$/, () => store.rules.list().map((r) => ({ ...r, action: actionOf(r) })));
 route('POST', /^\/api\/rules$/, async (ctx) => ({ id: store.rules.add(checkedRule(await readBody(ctx.req))) }));
 route('PUT', /^\/api\/rules\/(\d+)$/, async (ctx, id) => {
   if (!store.rules.update(id, checkedRule(await readBody(ctx.req)))) throw new HttpError(404, 'Rutina desconocida');
@@ -327,12 +428,17 @@ route('GET', /^\/api\/extras$/, async () => ({ weather: await getWeather(), usag
 route('POST', /^\/api\/weather\/search$/, async (ctx) => {
   const q = String((await readBody(ctx.req)).q ?? '').trim().slice(0, 60);
   if (q.length < 2) throw new HttpError(400, 'Escribe el nombre de tu localidad');
-  let json;
+  // Primero se busca en España; si no aparece nada, en el resto del mundo.
+  const search = async (country) => {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?count=20&language=es&format=json${country ? `&countryCode=${country}` : ''}&name=${encodeURIComponent(q)}`;
+    return (await (await fetch(url, { signal: AbortSignal.timeout(8000) })).json()).results ?? [];
+  };
+  let results;
   try {
-    const url = `https://geocoding-api.open-meteo.com/v1/search?count=6&language=es&name=${encodeURIComponent(q)}`;
-    json = await (await fetch(url, { signal: AbortSignal.timeout(8000) })).json();
+    results = await search('ES');
+    if (!results.length) results = await search(null);
   } catch { throw new HttpError(502, 'No se pudo consultar el servicio del tiempo'); }
-  return (json.results ?? []).map((r) => ({ name: r.name, region: [r.admin1, r.country].filter(Boolean).join(', '), lat: r.latitude, lon: r.longitude }));
+  return placeResults(results, q);
 });
 
 route('POST', /^\/api\/weather$/, async (ctx) => {
@@ -364,25 +470,26 @@ route('POST', /^\/api\/config$/, async (ctx) => {
 });
 
 route('POST', /^\/api\/discover$/, async () => airzone.discover());
+route('GET', /^\/api\/salud$/, () => ({ host: store.get('host'), ...salud.resumen({ rssi: cache.webserver?.wifi_rssi }) }));
 
 function validated(fn, input) {
   try { return fn(input); } catch (err) { throw new HttpError(400, err.message); }
 }
-function checkedRule(input) {
-  const rule = validated(validateRule, input);
-  if (!store.scenes.get(rule.sceneId)) throw new HttpError(400, 'La escena elegida no existe');
-  return rule;
+function checkScenes(item) {
+  for (const id of scenesUsedBy(item)) if (!store.scenes.get(id)) throw new HttpError(400, 'La escena elegida no existe');
+  return item;
 }
-function checkedSchedule(input) {
-  const sch = validated(validateSchedule, input);
-  if (!store.scenes.get(sch.sceneId)) throw new HttpError(400, 'La escena elegida no existe');
-  return sch;
-}
+const checkedRule = (input) => checkScenes(validated(validateRule, input));
+const checkedSchedule = (input) => checkScenes(validated(validateSchedule, input));
 
 const OPEN = /^\/api\/(session|auth\/(setup|login|logout))$/;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  if (!hostAllowed(req.headers.host, { passwordSet: auth.passwordSet(), machineName: os.hostname() })) {
+    res.writeHead(421, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Nombre de equipo no reconocido. Entra con la IP de este equipo o con localhost.');
+  }
   if (!url.pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
     return serveStatic(req, res, url.pathname);
@@ -393,7 +500,10 @@ const server = http.createServer(async (req, res) => {
     if (!auth.passwordSet() && !isDirectLocal(req)) {
       throw new HttpError(403, 'Céfiro no tiene contraseña y no acepta conexiones de fuera de casa. Ponle una desde la red local.');
     }
-    if (auth.passwordSet() && !OPEN.test(url.pathname) && !auth.isAuthed(req)) throw new HttpError(401, 'Inicia sesión');
+    if (!writeAllowed(req)) throw new HttpError(403, 'Petición rechazada: no viene de Céfiro');
+    // El vigilante de la bandeja (en este mismo equipo) consulta la salud sin sesión.
+    const trayCheck = url.pathname === '/api/salud' && req.method === 'GET' && isLoopback(req);
+    if (auth.passwordSet() && !OPEN.test(url.pathname) && !trayCheck && !auth.isAuthed(req)) throw new HttpError(401, 'Inicia sesión');
     for (const r of routes) {
       const m = r.method === req.method && r.pattern.exec(url.pathname);
       if (m) return json(res, 200, await r.handler(ctx, ...m.slice(1)), ctx.headers);
@@ -407,6 +517,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 async function start() {
+  // Primero se abre la web (la app responde al momento) y después se busca la máquina.
+  await new Promise((r) => server.listen(PORT, r));
+  console.log(`Céfiro escuchando en http://localhost:${PORT}  (datos en ${DATA_DIR})`);
   if (!store.get('host')) {
     const found = await airzone.discover();
     if (found.length === 1) { store.set('host', found[0].host); store.log('ajustes', `Máquina encontrada: ${found[0].host}`); }
@@ -416,9 +529,7 @@ async function start() {
   setInterval(() => tick().catch(console.error), 20_000).unref();
   setInterval(() => sample().catch(console.error), SAMPLE_MS).unref();
   sample().catch(console.error);
-  server.listen(PORT, () => {
-    console.log(`Céfiro escuchando en http://localhost:${PORT}  (datos en ${DATA_DIR}, máquina: ${store.get('host') ?? 'sin configurar'})`);
-  });
+  console.log(`Máquina: ${store.get('host') ?? 'sin configurar'}`);
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { server.close(); store.close(); process.exit(0); });

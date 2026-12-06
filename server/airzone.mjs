@@ -1,6 +1,30 @@
 // Cliente de la API local de Airzone (webserver en la red de casa, puerto 3000).
 import os from 'node:os';
+import { execFile } from 'node:child_process';
 import { isPrivateIPv4 } from './domain.mjs';
+
+// Busca en la tabla ARP del equipo (los vecinos de red que ya conoce) qué IP tiene una MAC.
+// Sirve en Windows («arp -a»), macOS y Linux («arp -an»).
+export function ipsFromArp(text, mac) {
+  const want = String(mac ?? '').toLowerCase().replace(/[^0-9a-f]/g, '');
+  if (want.length !== 12) return [];
+  const out = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const ip = /(\d{1,3}(?:\.\d{1,3}){3})/.exec(line)?.[1];
+    const m = /([0-9a-f]{1,2}(?:[:-][0-9a-f]{1,2}){5})/i.exec(line)?.[1];
+    if (!ip || !m || !isPrivateIPv4(ip)) continue;
+    const norm = m.split(/[:-]/).map((p) => p.padStart(2, '0')).join('').toLowerCase();
+    if (norm === want) out.push(ip);
+  }
+  return out;
+}
+
+function readArp() {
+  return new Promise((resolve) => {
+    const args = process.platform === 'win32' ? ['-a'] : ['-an'];
+    execFile('arp', args, { timeout: 4000, windowsHide: true }, (err, stdout) => resolve(err ? '' : stdout));
+  });
+}
 
 const WRITE_GAP_MS = 500; // la máquina puede ignorar órdenes demasiado seguidas
 
@@ -64,8 +88,17 @@ export class Airzone {
   async probe(host, timeout = 900) {
     try {
       const ws = await this.request('POST', 'webserver', {}, { host, timeout });
-      if (ws && (ws.ws_type || ws.mac)) return { host, type: ws.ws_type ?? '', firmware: ws.ws_firmware ?? '' };
+      if (ws && (ws.ws_type || ws.mac)) return { host, type: ws.ws_type ?? '', firmware: ws.ws_firmware ?? '', mac: ws.mac ?? null };
     } catch { /* no es un Airzone */ }
+    return null;
+  }
+
+  // Camino rápido: la máquina con esa MAC, si el equipo ya la tiene en su tabla ARP.
+  async findByMac(mac) {
+    for (const ip of ipsFromArp(await readArp(), mac)) {
+      const hit = await this.probe(`${ip}:3000`, 2000);
+      if (hit && (!hit.mac || hit.mac.toLowerCase() === mac.toLowerCase())) return hit;
+    }
     return null;
   }
 
