@@ -60,6 +60,7 @@ export function isDirectLocal(req) {
 export function createAuth(store) {
   // Intentos fallidos por dirección: un intruso no puede dejar fuera a los de casa.
   const tries = new Map();
+  const outsideFails = [];
 
   const readCookie = (req) => {
     const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '');
@@ -94,17 +95,27 @@ export function createAuth(store) {
       store.sessions.clear();
     },
     checkPassword(password, who = '') {
+      const now = Date.now();
       const t = tries.get(who) ?? { fails: 0, until: 0, strikes: 0 };
-      if (Date.now() < t.until) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
+      if (now < t.until) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
+      // Tope global para los de fuera: aunque vayan cambiando de dirección, no más de 30 fallos por minuto.
+      if (who !== 'casa') {
+        while (outsideFails.length && now - outsideFails[0] > LOCK_MS) outsideFails.shift();
+        if (outsideFails.length >= 30) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
+      }
       const ok = verifyPassword(password, store.get('password'));
       if (ok) { tries.delete(who); return true; }
+      if (who !== 'casa') outsideFails.push(now);
       if (++t.fails >= MAX_FAILS) {
         // Cada bloqueo dura el doble que el anterior (1, 2, 4… minutos, hasta una hora).
         t.until = Date.now() + Math.min(LOCK_MS * 2 ** t.strikes, 60 * LOCK_MS);
         t.strikes++; t.fails = 0;
       }
       tries.set(who, t);
-      if (tries.size > 1000) tries.delete(tries.keys().next().value);
+      // Si la tabla crece mucho, se olvidan primero las direcciones que no están bloqueadas.
+      if (tries.size > 1000) {
+        for (const [k, v] of tries) { if (v.until <= now) { tries.delete(k); if (tries.size <= 900) break; } }
+      }
       return false;
     },
   };

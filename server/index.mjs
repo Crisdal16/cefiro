@@ -311,7 +311,7 @@ route('POST', /^\/api\/auth\/setup$/, async (ctx) => {
 route('POST', /^\/api\/auth\/login$/, async (ctx) => {
   const { password } = await readBody(ctx.req);
   let ok;
-  try { ok = auth.checkPassword(password, isDirectLocal(ctx.req) ? 'casa' : (ctx.req.headers['cf-connecting-ip'] ?? clientAddress(ctx.req))); } catch (err) { throw new HttpError(429, err.message); }
+  try { ok = auth.checkPassword(password, loginKey(ctx.req)); } catch (err) { throw new HttpError(429, err.message); }
   if (!ok) throw new HttpError(401, 'Contraseña incorrecta');
   ctx.headers['Set-Cookie'] = auth.startSession(ctx.req);
   return { ok: true };
@@ -482,6 +482,14 @@ function checkScenes(item) {
 const checkedRule = (input) => checkScenes(validated(validateRule, input));
 const checkedSchedule = (input) => checkScenes(validated(validateSchedule, input));
 
+// A quién se le cuentan los intentos fallidos de contraseña. La IP que dice un túnel
+// (cf-connecting-ip) solo se cree si la petición viene del propio equipo, donde corre el túnel.
+function loginKey(req) {
+  if (isDirectLocal(req)) return 'casa';
+  const fromTunnel = isLoopback(req) && req.headers['cf-connecting-ip'];
+  return `fuera:${fromTunnel ? String(req.headers['cf-connecting-ip']).slice(0, 64) : clientAddress(req)}`;
+}
+
 const OPEN = /^\/api\/(session|auth\/(setup|login|logout))$/;
 
 const server = http.createServer(async (req, res) => {
@@ -502,7 +510,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (!writeAllowed(req)) throw new HttpError(403, 'Petición rechazada: no viene de Céfiro');
     // El vigilante de la bandeja (en este mismo equipo) consulta la salud sin sesión.
-    const trayCheck = url.pathname === '/api/salud' && req.method === 'GET' && isLoopback(req);
+    // Solo si llega del propio equipo y sin pasar por un proxy o túnel (sin cabeceras de reenvío).
+    const trayCheck = url.pathname === '/api/salud' && req.method === 'GET' && isLoopback(req) && isDirectLocal(req);
     if (auth.passwordSet() && !OPEN.test(url.pathname) && !trayCheck && !auth.isAuthed(req)) throw new HttpError(401, 'Inicia sesión');
     for (const r of routes) {
       const m = r.method === req.method && r.pattern.exec(url.pathname);
