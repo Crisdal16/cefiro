@@ -32,3 +32,19 @@ test('las órdenes deben llegar como JSON y desde el propio Céfiro (contra CSRF
   assert.equal(writeAllowed(req('POST', { 'content-type': 'application/json', origin: 'http://192.168.0.21:8787' })), true);
   assert.equal(writeAllowed(req('POST', { 'content-type': 'application/json', origin: 'https://evil.com' })), false);
 });
+
+test('contraseña: no se pueden lanzar intentos en paralelo para colarse antes del bloqueo', async () => {
+  const kv = new Map();
+  const store = { get: (k) => kv.get(k), set: (k, v) => kv.set(k, v), sessions: { clear() {} } };
+  const auth = createAuth(store);
+  auth.setPassword('correcta1');
+  const opt = { slowMs: 30 };
+  for (let i = 0; i < 30; i++) await auth.checkPassword('mala', `fuera:10.1.0.${i}`, opt); // bajo ataque
+  // Dos intentos a la vez desde la misma dirección: el segundo se rechaza.
+  const same = await Promise.allSettled([auth.checkPassword('mala', 'fuera:9.9.9.9', opt), auth.checkPassword('mala', 'fuera:9.9.9.9', opt)]);
+  assert.equal(same.filter((r) => r.status === 'rejected').length, 1);
+  // Bajo ataque, desde fuera solo pasa uno a la vez aunque cambien de dirección.
+  const many = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => auth.checkPassword('mala', `fuera:8.8.8.${i}`, opt)));
+  assert.equal(many.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(await auth.checkPassword('correcta1', 'casa', opt), true); // los de casa no esperan
+});

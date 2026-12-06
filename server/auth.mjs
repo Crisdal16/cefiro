@@ -61,6 +61,7 @@ export function createAuth(store) {
   // Intentos fallidos por dirección: un intruso no puede dejar fuera a los de casa.
   const tries = new Map();
   const outsideFails = [];
+  let outsidePending = 0;
 
   const readCookie = (req) => {
     const m = new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '');
@@ -96,15 +97,32 @@ export function createAuth(store) {
     },
     async checkPassword(password, who = '', { slowMs = 2000 } = {}) {
       const now = Date.now();
-      const t = tries.get(who) ?? { fails: 0, until: 0, strikes: 0 };
-      if (now < t.until) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
-      // Tope global para los de fuera: si hay muchos fallos en el último minuto (aunque cambien de
-      // dirección), cada intento se frena unos segundos. No se rechaza: la contraseña buena entra igual.
-      if (who !== 'casa') {
-        while (outsideFails.length && now - outsideFails[0] > LOCK_MS) outsideFails.shift();
-        if (outsideFails.length >= 30) await new Promise((r) => setTimeout(r, slowMs));
+      const t = tries.get(who) ?? { fails: 0, until: 0, strikes: 0, pending: 0 };
+      tries.set(who, t);
+      const busy = new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
+      if (now < t.until) throw busy;
+      // Un solo intento a la vez por dirección, y pocos a la vez en total desde fuera: así nadie
+      // lanza cientos en paralelo para colarse antes de que cuenten los fallos.
+      // Bajo ataque (muchos fallos de fuera en el último minuto) los de fuera van de uno en uno.
+      while (outsideFails.length && now - outsideFails[0] > LOCK_MS) outsideFails.shift();
+      const maxOutside = outsideFails.length >= 30 ? 1 : 10;
+      if (t.pending >= 1 || (who !== 'casa' && outsidePending >= maxOutside)) throw busy;
+      t.pending++;
+      if (who !== 'casa') outsidePending++;
+      let ok;
+      try {
+        // Tope global para los de fuera: si hay muchos fallos en el último minuto (aunque cambien de
+        // dirección), cada intento se frena unos segundos. No se rechaza: la contraseña buena entra igual.
+        if (who !== 'casa') {
+          while (outsideFails.length && now - outsideFails[0] > LOCK_MS) outsideFails.shift();
+          if (outsideFails.length >= 30) await new Promise((r) => setTimeout(r, slowMs));
+          if (Date.now() < t.until) throw busy;
+        }
+        ok = verifyPassword(password, store.get('password'));
+      } finally {
+        t.pending--;
+        if (who !== 'casa') outsidePending--;
       }
-      const ok = verifyPassword(password, store.get('password'));
       if (ok) { tries.delete(who); return true; }
       if (who !== 'casa') outsideFails.push(now);
       if (++t.fails >= MAX_FAILS) {
@@ -115,7 +133,7 @@ export function createAuth(store) {
       tries.set(who, t);
       // Si la tabla crece mucho, se olvidan primero las direcciones que no están bloqueadas.
       if (tries.size > 1000) {
-        for (const [k, v] of tries) { if (v.until <= now) { tries.delete(k); if (tries.size <= 900) break; } }
+        for (const [k, v] of tries) { if (v.until <= now && !v.pending) { tries.delete(k); if (tries.size <= 900) break; } }
       }
       return false;
     },
