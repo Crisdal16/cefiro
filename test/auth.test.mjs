@@ -2,15 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hostAllowed, writeAllowed, createAuth, hashPassword } from '../server/auth.mjs';
 
-test('contraseña: el bloqueo es por dirección y hay un tope global para los de fuera', () => {
+test('contraseña: el bloqueo es por dirección y el tope global frena sin dejar fuera a nadie', async () => {
   const kv = { password: hashPassword('correcta1') };
   const auth = createAuth({ get: (k) => kv[k] ?? null, sessions: {} });
-  for (let i = 0; i < 5; i++) auth.checkPassword('mala', 'fuera:1.2.3.4');
-  assert.throws(() => auth.checkPassword('correcta1', 'fuera:1.2.3.4'), /Demasiados/);
-  assert.equal(auth.checkPassword('correcta1', 'casa'), true); // los de casa siguen entrando
-  for (let i = 0; i < 25; i++) auth.checkPassword('mala', `fuera:10.0.0.${i}`); // 5 + 25 = 30 fallos en un minuto
-  assert.throws(() => auth.checkPassword('mala', 'fuera:9.9.9.9'), /Demasiados/);
-  assert.equal(auth.checkPassword('correcta1', 'casa'), true);
+  const opt = { slowMs: 30 };
+  for (let i = 0; i < 5; i++) await auth.checkPassword('mala', 'fuera:1.2.3.4', opt);
+  await assert.rejects(() => auth.checkPassword('correcta1', 'fuera:1.2.3.4', opt), /Demasiados/);
+  assert.equal(await auth.checkPassword('correcta1', 'casa', opt), true); // los de casa siguen entrando
+  for (let i = 0; i < 25; i++) await auth.checkPassword('mala', `fuera:10.0.0.${i}`, opt); // 30 fallos en un minuto
+  const t0 = Date.now();
+  // Con el tope alcanzado, otra dirección con la contraseña buena entra, solo que más despacio.
+  assert.equal(await auth.checkPassword('correcta1', 'fuera:5.6.7.8', opt), true);
+  assert.ok(Date.now() - t0 >= 25);
 });
 
 test('sin contraseña solo se aceptan nombres de casa (contra el DNS rebinding)', () => {

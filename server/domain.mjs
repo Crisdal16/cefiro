@@ -56,6 +56,8 @@ export function normalizeZone(raw, masterModes) {
     speeds: Array.isArray(raw.speed_values) ? raw.speed_values
       : (Number.isInteger(raw.speeds) ? Array.from({ length: raw.speeds + 1 }, (_, i) => i) : []),
     demand: Boolean(raw.heat_demand || raw.cold_demand || raw.air_demand || raw.floor_demand),
+    // Pide frío o calor de verdad (la ventilación sola no pone en marcha el compresor).
+    compressor: Boolean(raw.heat_demand || raw.cold_demand || raw.floor_demand),
     antifreeze: raw.antifreeze === 1,
     // Dirección del aire (solo lectura: el webserver confirma la orden pero no la aplica).
     // Índice dentro de la lista de ángulos que ofrece la rejilla.
@@ -116,6 +118,18 @@ export function limitsForTarget(zone, mode) {
   if (m === 3 && zone.limits?.heat) return { ...zone.limits.heat, step: zone.step };
   if ((m === 2 || m === 5) && zone.limits?.cool) return { ...zone.limits.cool, step: zone.step };
   return zone;
+}
+
+// ¿La máquina ya refleja esta orden? Sirve para comprobar que la ha aplicado de verdad.
+export function commandApplied(cmd, zones) {
+  const z = zones.find((x) => x.systemID === cmd.systemID && x.zoneID === cmd.zoneID);
+  if (!z) return false;
+  if (cmd.on != null && z.on !== Boolean(cmd.on)) return false;
+  if (cmd.setpoint != null && Math.abs(Number(z.setpoint) - cmd.setpoint) > 0.01) return false;
+  if (cmd.mode != null && z.mode !== cmd.mode) return false;
+  if (cmd.sleep != null && z.sleep !== cmd.sleep) return false;
+  if (cmd.speed != null && z.speed !== cmd.speed) return false;
+  return true;
 }
 
 // Una escena guarda { mode, sleep, zones: { '1:2' | '*': { on, setpoint } } }.
@@ -390,11 +404,17 @@ export function usageByDay(rows, days, now, sampleMinutes = 5) {
     out.push({ day: dayKey(d), minutes: 0 });
   }
   const byDay = new Map(out.map((o) => [o.day, o]));
-  for (const row of rows) {
+  // Cada muestra vale el tiempo real hasta la siguiente, como mucho un intervalo: las muestras de
+  // más al reiniciar no inflan la cuenta, y los huecos con el equipo apagado no suman.
+  const sorted = [...rows].sort((a, b) => a.ts - b.ts);
+  for (const [i, row] of sorted.entries()) {
     if (!row.demand) continue;
+    const nextTs = sorted[i + 1]?.ts ?? Math.min(now.getTime(), row.ts + sampleMinutes * 60e3);
+    const minutes = Math.min(sampleMinutes, Math.max(0, (nextTs - row.ts) / 60e3));
     const slot = byDay.get(dayKey(new Date(row.ts)));
-    if (slot) slot.minutes += sampleMinutes;
+    if (slot) slot.minutes += minutes;
   }
+  for (const o of out) o.minutes = Math.round(o.minutes);
   return out;
 }
 

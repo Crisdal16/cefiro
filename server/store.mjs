@@ -17,6 +17,7 @@ export function openStore(dataDir) {
     CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, last_run TEXT);
     CREATE TABLE IF NOT EXISTS samples (ts INTEGER NOT NULL, zone TEXT NOT NULL, temp REAL, hum REAL, setpoint REAL, is_on INTEGER, demand INTEGER);
     CREATE INDEX IF NOT EXISTS samples_zone_ts ON samples (zone, ts);
+    CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
     CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, source TEXT NOT NULL, text TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
   `);
@@ -45,7 +46,7 @@ export function openStore(dataDir) {
 
     addSamples(zones, ts = Date.now()) {
       const ins = db.prepare('INSERT INTO samples (ts, zone, temp, hum, setpoint, is_on, demand) VALUES (?, ?, ?, ?, ?, ?, ?)');
-      for (const z of zones) ins.run(ts, z.key, z.temp ?? null, z.humidity ?? null, z.setpoint ?? null, z.on ? 1 : 0, z.demand ? 1 : 0);
+      for (const z of zones) ins.run(ts, z.key, z.temp ?? null, z.humidity ?? null, z.setpoint ?? null, z.on ? 1 : 0, (z.compressor ?? z.demand) ? 1 : 0);
       db.prepare('DELETE FROM samples WHERE ts < ?').run(ts - HISTORY_DAYS * 86400e3);
     },
     history(zone, hours) {

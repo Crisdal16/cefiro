@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   clampSetpoint, normalizeAll, buildCommands, sceneCommands, validateScene, validateSchedule,
   isDue, minuteStamp, parseDeviceHost, isPrivateIPv4, bulkCommands, validateRule, ruleMatches, usageByDay, validatePlace,
-  dueEvent, nextRun, isPaused, endOffCommands, limitsForTarget, scenesUsedBy, placeResults,
+  dueEvent, nextRun, isPaused, endOffCommands, limitsForTarget, scenesUsedBy, placeResults, commandApplied,
 } from '../server/domain.mjs';
 import { hashPassword, verifyPassword, isDirectLocal } from '../server/auth.mjs';
 
@@ -239,6 +239,16 @@ test('uso por día: suma los minutos con la máquina trabajando', () => {
   assert.deepEqual(days.at(-1), { day: '2026-11-16', minutes: 10 });
   assert.deepEqual(days.at(-2), { day: '2026-11-15', minutes: 5 });
   assert.equal(days[0].minutes, 0);
+  // Muestras de más (un reinicio a los 2 minutos) no inflan la cuenta.
+  const extra = usageByDay([{ ts: at(16, 9, 0), demand: 1 }, { ts: at(16, 9, 2), demand: 1 }, { ts: at(16, 9, 7), demand: 0 }], 1, now);
+  assert.equal(extra[0].minutes, 7);
+});
+
+test('se comprueba si la máquina ha aplicado de verdad una orden', () => {
+  assert.equal(commandApplied({ systemID: 1, zoneID: 2, on: 1, setpoint: 21 }, zones), true);
+  assert.equal(commandApplied({ systemID: 1, zoneID: 2, setpoint: 22 }, zones), false);
+  assert.equal(commandApplied({ systemID: 1, zoneID: 1, mode: 3 }, zones), true);
+  assert.equal(commandApplied({ systemID: 9, zoneID: 9, on: 1 }, zones), false);
 });
 
 test('la localidad del tiempo se guarda con coordenadas aproximadas', () => {

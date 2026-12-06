@@ -59,7 +59,19 @@ export class Airzone {
 
   // El webserver es un aparato pequeño: las zonas se leen en cada sondeo, pero los datos del
   // sistema y del propio webserver (que casi nunca cambian) solo una vez por minuto.
-  async readAll() {
+  // Lecturas y escrituras van por la misma fila: el webserver se atasca si le llegan a la vez.
+  exclusive(fn) {
+    const result = this.queue.then(fn, fn);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+
+  // Al cambiar de máquina se olvidan los datos de la anterior.
+  forget() { this.info = null; }
+
+  readAll() { return this.exclusive(() => this.readAllNow()); }
+
+  async readAllNow() {
     const hvac = await this.request('POST', 'hvac', { systemID: 0, zoneID: 0 });
     if (!this.info || Date.now() - this.info.ts > 60_000) {
       const systems = await this.request('POST', 'hvac', { systemID: 127 }).catch(() => null);
@@ -80,9 +92,7 @@ export class Airzone {
         this.lastWrite = Date.now();
       }
     };
-    const result = this.queue.then(run, run);
-    this.queue = result.catch(() => {});
-    return result;
+    return this.exclusive(run);
   }
 
   async probe(host, timeout = 900) {

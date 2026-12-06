@@ -67,7 +67,7 @@ export function createAuth(store) {
     return m ? m[1] : null;
   };
   const cookieFor = (req, value, maxAge) => {
-    const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    const secure = req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     return `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`;
   };
 
@@ -94,14 +94,15 @@ export function createAuth(store) {
       store.set('password', hashPassword(password));
       store.sessions.clear();
     },
-    checkPassword(password, who = '') {
+    async checkPassword(password, who = '', { slowMs = 2000 } = {}) {
       const now = Date.now();
       const t = tries.get(who) ?? { fails: 0, until: 0, strikes: 0 };
       if (now < t.until) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
-      // Tope global para los de fuera: aunque vayan cambiando de dirección, no más de 30 fallos por minuto.
+      // Tope global para los de fuera: si hay muchos fallos en el último minuto (aunque cambien de
+      // dirección), cada intento se frena unos segundos. No se rechaza: la contraseña buena entra igual.
       if (who !== 'casa') {
         while (outsideFails.length && now - outsideFails[0] > LOCK_MS) outsideFails.shift();
-        if (outsideFails.length >= 30) throw new Error('Demasiados intentos. Espera un poco antes de volver a probar.');
+        if (outsideFails.length >= 30) await new Promise((r) => setTimeout(r, slowMs));
       }
       const ok = verifyPassword(password, store.get('password'));
       if (ok) { tries.delete(who); return true; }

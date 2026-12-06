@@ -37,6 +37,10 @@ function Start-Servidor {
         [System.Windows.Forms.MessageBox]::Show('No encuentro Node.js en este equipo.', 'Céfiro') | Out-Null
         return
     }
+    # El registro no crece sin fin: pasado 1 MB se guarda como .old (solo la copia anterior).
+    if ((Test-Path $Log) -and (Get-Item $Log).Length -gt 1MB) {
+        try { Move-Item $Log "$Log.old" -Force } catch { }
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
     $psi.Arguments = "/c `"`"$node`" --disable-warning=ExperimentalWarning server/index.mjs >> `"$Log`" 2>&1`""
@@ -153,7 +157,7 @@ $script:sinRespuesta = 0
 function Update-Estado {
     $nuevo = 'sin-cefiro'
     try {
-        $s = Invoke-RestMethod "$Url/api/salud" -TimeoutSec 8
+        $s = Invoke-RestMethod "$Url/api/salud" -TimeoutSec 4
         $script:sinRespuesta = 0
         $nuevo = if ($s.conectada) { 'ok' } else { 'sin-maquina' }
     } catch {

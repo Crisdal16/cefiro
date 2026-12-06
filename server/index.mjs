@@ -1,5 +1,6 @@
 // Céfiro: servidor propio para controlar un sistema Airzone por su API local.
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,7 @@ import { createAuth, isDirectLocal, hostAllowed, writeAllowed, isLoopback, clien
 import {
   normalizeAll, buildCommands, sceneCommands, validateScene, validateSchedule,
   parseDeviceHost, parseZoneKey, minuteStamp, bulkCommands, validateRule, ruleMatches, usageByDay, validatePlace,
-  dueEvent, nextRun, isPaused, scenesUsedBy, endOffCommands, placeResults,
+  dueEvent, nextRun, isPaused, scenesUsedBy, endOffCommands, placeResults, commandApplied,
 } from './domain.mjs';
 import { Salud } from './salud.mjs';
 
@@ -49,8 +50,17 @@ if (!store.get('seed_ventilar')) {
 
 const cache = { ts: 0, zones: [], systems: [], webserver: null, error: null, since: null };
 let refreshing = null;
+let refreshStarted = 0;
+
+// Un sondeo que empiece después de ahora (no uno que ya estaba en marcha con datos de antes).
+async function freshRefresh() {
+  const since = Date.now();
+  if (refreshing && refreshStarted < since) await refreshing;
+  return refresh();
+}
 
 function refresh() {
+  if (!refreshing) refreshStarted = Date.now();
   refreshing ??= (async () => {
     try {
       // El webserver es frágil: un fallo suelto se reintenta una vez antes de contarlo.
@@ -94,16 +104,36 @@ async function buscarMaquina(anterior) {
   }
 }
 
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const zoneLabel = (cmd) => cache.zones.find((z) => z.systemID === cmd.systemID && z.zoneID === cmd.zoneID)?.name ?? `zona ${cmd.zoneID}`;
+
+// Envía las órdenes una a una. Si una falla, sigue con las demás. Después comprueba que la máquina
+// las ha aplicado de verdad (este webserver a veces dice que sí y no lo hace) y repite una vez las que no.
 async function send(commands, source, label) {
+  const failed = [];
   for (const [i, cmd] of commands.entries()) {
-    await airzone.write(cmd);
+    try { await airzone.write(cmd); } catch (err) { failed.push({ cmd, err }); }
     // El modo tarda en llegar de la zona maestra al resto: si detrás van consignas, se espera.
-    if (cmd.mode != null && i < commands.length - 1) await new Promise((r) => setTimeout(r, 1500));
+    if (cmd.mode != null && i < commands.length - 1) await sleepMs(1500);
   }
-  store.log(source, label);
-  // El cambio de modo tarda un poco más en propagarse de la zona maestra a las demás.
-  await new Promise((r) => setTimeout(r, commands.some((c) => c.mode != null) ? 1500 : 350));
-  await refresh();
+  if (failed.length === commands.length) {
+    store.log(source, `${label}: la máquina no aceptó ninguna orden (${failed[0].err.message})`);
+    throw failed[0].err;
+  }
+  await sleepMs(commands.some((c) => c.mode != null) ? 1500 : 350);
+  await freshRefresh();
+  const sent = commands.filter((c) => !failed.some((f) => f.cmd === c));
+  let pending = cache.error ? [] : sent.filter((c) => !commandApplied(c, cache.zones));
+  if (pending.length) {
+    for (const cmd of pending) await airzone.write(cmd).catch(() => {});
+    await sleepMs(pending.some((c) => c.mode != null) ? 1500 : 600);
+    await freshRefresh();
+    pending = cache.error ? [] : pending.filter((c) => !commandApplied(c, cache.zones));
+  }
+  const problems = [...failed.map((f) => f.cmd), ...pending];
+  store.log(source, problems.length
+    ? `${label} · sin aplicar en ${[...new Set(problems.map(zoneLabel))].join(', ')}`
+    : label);
 }
 
 async function runScene(scene, source, label = `Escena «${scene.name}»`) {
@@ -281,9 +311,14 @@ function serveStatic(req, res, pathname) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('No encontrado');
   }
+  // ETag por fecha y tamaño: el navegador solo vuelve a descargar lo que ha cambiado.
+  const st = fs.statSync(file);
+  const etag = `"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
+  if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' }); return res.end(); }
   res.writeHead(200, {
     'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
     'Cache-Control': 'no-cache',
+    ETag: etag,
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
@@ -301,7 +336,13 @@ route('GET', /^\/api\/session$/, (ctx) => ({
 route('POST', /^\/api\/auth\/setup$/, async (ctx) => {
   // La primera contraseña solo puede ponerse desde la red de casa; cambiarla exige sesión.
   if (auth.passwordSet() ? !auth.isAuthed(ctx.req) : !isDirectLocal(ctx.req)) throw new HttpError(403, 'No permitido');
-  const { password } = await readBody(ctx.req);
+  const { password, current } = await readBody(ctx.req);
+  // Para cambiarla hay que saber la actual: un móvil desbloqueado no basta para echar al dueño.
+  if (auth.passwordSet()) {
+    let ok = false;
+    try { ok = await auth.checkPassword(current ?? '', loginKey(ctx.req)); } catch (err) { throw new HttpError(429, err.message); }
+    if (!ok) throw new HttpError(403, 'La contraseña actual no es correcta');
+  }
   try { auth.setPassword(password); } catch (err) { throw new HttpError(400, err.message); }
   store.log('ajustes', 'Contraseña establecida');
   ctx.headers['Set-Cookie'] = auth.startSession(ctx.req);
@@ -311,7 +352,7 @@ route('POST', /^\/api\/auth\/setup$/, async (ctx) => {
 route('POST', /^\/api\/auth\/login$/, async (ctx) => {
   const { password } = await readBody(ctx.req);
   let ok;
-  try { ok = auth.checkPassword(password, loginKey(ctx.req)); } catch (err) { throw new HttpError(429, err.message); }
+  try { ok = await auth.checkPassword(password, loginKey(ctx.req)); } catch (err) { throw new HttpError(429, err.message); }
   if (!ok) throw new HttpError(401, 'Contraseña incorrecta');
   ctx.headers['Set-Cookie'] = auth.startSession(ctx.req);
   return { ok: true };
@@ -463,9 +504,15 @@ route('POST', /^\/api\/config$/, async (ctx) => {
   const host = parseDeviceHost((await readBody(ctx.req)).host);
   if (!host) throw new HttpError(400, 'Escribe una IP de tu red local, por ejemplo 192.168.1.50');
   if (!(await airzone.probe(host, 3000))) throw new HttpError(400, `En ${host} no responde ningún Airzone`);
+  if (host !== store.get('host')) {
+    // Otra máquina: se olvida lo que se sabía de la anterior (su MAC incluida).
+    airzone.forget();
+    salud.m.mac = null;
+    salud.cambiada = true;
+  }
   store.set('host', host);
   store.log('ajustes', `Máquina: ${host}`);
-  await refresh();
+  await freshRefresh();
   return publicState();
 });
 
@@ -492,7 +539,10 @@ function loginKey(req) {
 
 const OPEN = /^\/api\/(session|auth\/(setup|login|logout))$/;
 
-const server = http.createServer(async (req, res) => {
+// Con CEFIRO_CERT y CEFIRO_KEY (certificado y clave en PEM) sirve por HTTPS: así el móvil la instala como app.
+const TLS = process.env.CEFIRO_CERT && process.env.CEFIRO_KEY
+  ? { cert: fs.readFileSync(process.env.CEFIRO_CERT), key: fs.readFileSync(process.env.CEFIRO_KEY) } : null;
+const handler = async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (!hostAllowed(req.headers.host, { passwordSet: auth.passwordSet(), machineName: os.hostname() })) {
     res.writeHead(421, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -523,12 +573,13 @@ const server = http.createServer(async (req, res) => {
     if (!err.status) console.error(err);
     json(res, status, { error: err.message }, ctx.headers);
   }
-});
+};
+const server = TLS ? https.createServer(TLS, handler) : http.createServer(handler);
 
 async function start() {
   // Primero se abre la web (la app responde al momento) y después se busca la máquina.
   await new Promise((r) => server.listen(PORT, r));
-  console.log(`Céfiro escuchando en http://localhost:${PORT}  (datos en ${DATA_DIR})`);
+  console.log(`Céfiro escuchando en ${TLS ? 'https' : 'http'}://localhost:${PORT}  (datos en ${DATA_DIR})`);
   if (!store.get('host')) {
     const found = await airzone.discover();
     if (found.length === 1) { store.set('host', found[0].host); store.log('ajustes', `Máquina encontrada: ${found[0].host}`); }

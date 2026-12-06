@@ -26,6 +26,7 @@ const S = {
   openZone: null, // zona abierta en el panel
   routineView: 'lista',
   places: null,   // resultados de buscar localidad
+  histHours: 24,  // tramo del historial en el panel de zona
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -53,13 +54,22 @@ const ICON = {
 async function api(path, { method = 'GET', body } = {}) {
   // Toda orden va como JSON: el servidor rechaza lo demás (protección contra webs ajenas).
   if (method !== 'GET' && body === undefined) body = {};
-  const res = await fetch(`/api/${path}`, {
-    method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(`/api/${path}`, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(method === 'GET' ? 12_000 : 45_000),
+    });
+  } catch {
+    throw new Error('No llego a Céfiro. Comprueba que estás en la WiFi de casa.');
+  }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && S.session?.authed) { S.session.authed = false; render(); }
+  // Sesión caducada (o contraseña puesta desde otro equipo): a la pantalla de entrada.
+  if (res.status === 401 && S.session && (S.session.authed || !S.session.passwordSet)) {
+    S.session = { ...S.session, passwordSet: true, authed: false }; render();
+  }
   if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
   return data;
 }
@@ -95,17 +105,24 @@ function setLocal(key, fields) {
 
 const canUse = () => S.session && (!S.session.passwordSet || S.session.authed);
 
+// Sondeo: nunca dos a la vez, y una respuesta vieja que llega tarde no pisa a una nueva.
+let pollSeq = 0, polling = false;
 async function poll() {
-  if (document.hidden || !canUse()) return;
+  if (document.hidden || !canUse() || polling) return;
+  polling = true;
+  const seq = ++pollSeq;
   try {
-    S.state = await api('state');
+    const st = await api('state');
+    if (seq === pollSeq) S.state = st;
   } catch (err) {
     if (S.state) S.state = { ...S.state, ok: false, error: err.message };
-  }
+  } finally { polling = false; }
   renderStatus();
   if (S.tab === 'inicio') renderView();
-  if (S.openZone && dlg.open) renderZonePanel(false);
+  if (S.openZone && dlg.open) renderZonePanel(false, true);
 }
+// Una orden propia invalida cualquier sondeo que estuviera en camino.
+const freshState = (st) => { pollSeq++; S.state = st; };
 
 async function loadLists() {
   [S.scenes, S.schedules, S.rules, S.log, S.pause] = await Promise.all([api('scenes'), api('schedules'), api('rules'), api('log'), api('pause')]);
@@ -120,6 +137,9 @@ async function loadExtras() {
 // ---- Órdenes ----
 
 const timers = {};
+const inflight = {};
+// Suelta los valores optimistas de estas zonas, salvo los que aún esperan respuesta.
+const releaseLocal = (keys) => { for (const k of keys) if (!timers[`${k}:p`] && !inflight[k]) delete S.local[k]; };
 function sendZone(key, fields, { debounce = 0 } = {}) {
   setLocal(key, fields);
   renderView();
@@ -129,12 +149,15 @@ function sendZone(key, fields, { debounce = 0 } = {}) {
   timers[`${key}:p`] = pending;
   timers[key] = setTimeout(async () => {
     delete timers[`${key}:p`];
+    inflight[key] = (inflight[key] ?? 0) + 1;
     try {
-      S.state = await api(`zones/${key}`, { method: 'POST', body: pending });
+      freshState(await api(`zones/${key}`, { method: 'POST', body: pending }));
     } catch (err) {
       toast(err.message);
     }
-    delete S.local[key];
+    inflight[key]--;
+    // Solo se suelta el valor optimista si no queda nada más pendiente para esta zona.
+    if (!inflight[key] && !timers[`${key}:p`]) delete S.local[key];
     renderStatus(); renderView();
     if (S.openZone === key && dlg.open) renderZonePanel(false);
   }, debounce);
@@ -235,7 +258,7 @@ function viewInicio() {
   const w = S.extras?.weather;
   const lost = !S.state.ok ? offlineNotice(false) : '';
 
-  return `${lost}
+  return `${lost}${alertsNotice(zs)}
     <section class="hero" aria-label="Resumen de la casa">
       <div class="hero-main">
         <div class="hero-label">Dentro</div>
@@ -245,7 +268,7 @@ function viewInicio() {
       ${w ? `<div class="hero-out">
         <div class="hero-label">Fuera · ${esc(w.place)}</div>
         <div class="hero-out-temp">${w.temp == null ? '–' : `${fmt(w.temp)}°`}</div>
-        <div class="hero-sub">${esc(weatherText(w.code))}${w.humidity != null ? ` · ${w.humidity} %` : ''}</div>
+        <div class="hero-sub">${esc(weatherText(w.code))}${w.humidity != null ? ` · ${esc(w.humidity)} %` : ''}</div>
       </div>` : ''}
     </section>
 
@@ -257,7 +280,7 @@ function viewInicio() {
 
     <div class="house-mode">
       <div class="label">Modo de la casa</div>
-      <div class="chips ${modeOf(master).cls}">${master.modes.map((m) => `<button class="chip" data-act="house-mode" data-mode="${m}" aria-pressed="${m === master.mode}">${esc(MODE[m]?.name ?? `Modo ${m}`)}</button>`).join('')}</div>
+      <div class="chips ${modeOf(master).cls}">${master.modes.map((m) => `<button class="chip" data-act="house-mode" data-mode="${esc(m)}" aria-pressed="${m === master.mode}">${esc(MODE[m]?.name ?? `Modo ${m}`)}</button>`).join('')}</div>
     </div>
 
     ${S.scenes.length ? `<h1>Escenas</h1>
@@ -275,7 +298,7 @@ function viewInicio() {
           </div>
           <button class="zone-body" data-act="open-zone" data-key="${z.key}" tabindex="-1" aria-hidden="true">
             <span class="zone-temp">${fmt(z.temp)}°</span>
-            <span class="zone-sub">${z.humidity != null ? `${z.humidity} % humedad` : ''}${z.battery != null && z.battery < 25 ? ' · pila baja' : ''}</span>
+            <span class="zone-sub">${z.humidity != null ? `${esc(z.humidity)} % humedad` : ''}${z.battery != null && z.battery < 25 ? ' · pila baja' : ''}</span>
           </button>
           ${z.on
             ? `<div class="zone-foot"><span class="zone-state">${esc(zoneStatus(z))}</span>${stepper(z.key, z, 'compact')}</div>`
@@ -283,6 +306,19 @@ function viewInicio() {
         </article>`).join('')}
     </div>
     ${usageCard()}`;
+}
+
+// Avisos de la propia máquina (errores de zona o de sistema) y pilas bajas de los termostatos.
+function alertsNotice(zs) {
+  const errText = (e) => (typeof e === 'object' && e ? Object.values(e).join(' ') : String(e));
+  const items = [];
+  for (const z of zs) {
+    for (const e of z.errors ?? []) items.push(`${z.name}: ${errText(e)}`);
+    if (z.battery != null && z.battery < 25) items.push(`${z.name}: pila del termostato al ${z.battery} %`);
+  }
+  for (const sys of S.state?.systems ?? []) for (const e of sys.errors ?? []) items.push(`Sistema: ${errText(e)}`);
+  if (!items.length) return '';
+  return `<div class="notice warn"><p><strong>Avisos de la máquina</strong></p><ul class="small">${[...new Set(items)].map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>`;
 }
 
 function offlineNotice(empty) {
@@ -443,7 +479,7 @@ function viewAjustes() {
         <dt>Estado</dt><dd>${st.ok ? 'Conectada' : esc(st.error ?? 'Sin conexión')}</dd>
         <dt>Dirección</dt><dd>${esc(st.host ?? 'Sin configurar')}</dd>
         ${sys ? `<dt>Equipo</dt><dd>${esc(sys.manufacturer || '–')}</dd>` : ''}
-        ${st.webserver ? `<dt>Señal WiFi</dt><dd>${st.webserver.rssi ?? '–'} dBm</dd>` : ''}
+        ${st.webserver ? `<dt>Señal WiFi</dt><dd>${esc(st.webserver.rssi ?? '–')} dBm</dd>` : ''}
         <dt>Habitaciones</dt><dd>${st.zones?.length ?? 0}</dd>
       </dl>
       <details><summary>Cambiar de máquina</summary>
@@ -484,6 +520,7 @@ function viewAjustes() {
     <div class="card">
       ${pw ? '<p>Céfiro está protegido con contraseña.</p>' : '<div class="notice"><p><strong>Sin contraseña.</strong> Cualquiera conectado a tu WiFi puede usar Céfiro, y el acceso desde fuera de casa está bloqueado hasta que pongas una.</p></div>'}
       <form class="field" data-form="password">
+        ${pw ? '<label for="pwc">Contraseña actual</label><input id="pwc" name="current" type="password" autocomplete="current-password" required>' : ''}
         <label for="pw">${pw ? 'Nueva contraseña' : 'Contraseña'} (mínimo 8 caracteres)</label>
         <div class="row"><input id="pw" name="password" type="password" autocomplete="new-password" minlength="8" required><button class="btn tonal">${pw ? 'Cambiar' : 'Guardar'}</button></div>
       </form>
@@ -509,7 +546,10 @@ function viewLogin() {
 let lastHtml = '';
 function renderView() {
   let html;
-  if (!S.session) html = '<p class="muted">Cargando…</p>';
+  if (S.unreachable) html = `<section class="card"><h2>No llego a Céfiro</h2>
+    <p class="muted">Comprueba que el ordenador de casa está encendido y que estás en la misma WiFi (o en Tailscale). Lo vuelvo a intentar solo cada pocos segundos.</p>
+    <button class="btn" data-act="retry-boot">Reintentar ahora</button></section>`;
+  else if (!S.session) html = '<p class="muted">Cargando…</p>';
   else if (!canUse()) html = viewLogin();
   else {
     // No se repinta mientras se escribe en un formulario de la vista.
@@ -546,9 +586,16 @@ const panelFoot = (id, kind) => `<div class="dlg-foot">${id ? `<button type="but
 
 const angleText = (list, index) => (list[index] != null ? `${list[index]}°` : '–');
 
-function renderZonePanel(withChart = true) {
+// fromPoll: repintado por el sondeo. Si la zona no ha cambiado no se toca nada (no se pierde el
+// desplazamiento ni el foco) y, si cambia, se conserva la posición del panel.
+let panelSig = '';
+function renderZonePanel(withChart = true, fromPoll = false) {
   const z = zones().find((x) => x.key === S.openZone);
   if (!z) return closePanel();
+  const sig = JSON.stringify(z) + S.histHours;
+  if (fromPoll && sig === panelSig) return;
+  panelSig = sig;
+  const scroll = dlg.open ? dlg.scrollTop : 0;
   const chart = dlg.querySelector('#chart')?.innerHTML ?? '<p class="muted small">Cargando…</p>';
   const moreOpen = dlg.querySelector('#more')?.open ? 'open' : '';
   const hasAngles = z.heatAngles.length || z.coldAngles.length;
@@ -558,7 +605,7 @@ function renderZonePanel(withChart = true) {
       ${stepper(z.key, z)}
       <div class="facts">
         <span>Ahora <strong>${fmt(z.temp)}°</strong></span>
-        ${z.humidity != null ? `<span>Humedad <strong>${z.humidity} %</strong></span>` : ''}
+        ${z.humidity != null ? `<span>Humedad <strong>${esc(z.humidity)} %</strong></span>` : ''}
         <span>${esc(zoneStatus(z))}</span>
       </div>
     </div>
@@ -568,8 +615,12 @@ function renderZonePanel(withChart = true) {
     </div>
     <div class="field">
       <div class="label">Modo <span class="muted">· igual para toda la casa</span></div>
-      <div class="chips">${z.modes.map((m) => `<button class="chip" data-act="mode" data-key="${z.key}" data-mode="${m}" aria-pressed="${m === z.mode}">${esc(MODE[m]?.name ?? `Modo ${m}`)}</button>`).join('')}</div>
+      <div class="chips">${z.modes.map((m) => `<button class="chip" data-act="mode" data-key="${z.key}" data-mode="${esc(m)}" aria-pressed="${m === z.mode}">${esc(MODE[m]?.name ?? `Modo ${m}`)}</button>`).join('')}</div>
     </div>
+    ${z.speeds.length > 1 ? `<div class="field">
+      <div class="label">Velocidad del aire</div>
+      <div class="chips">${z.speeds.map((v) => `<button class="chip" data-act="speed" data-key="${esc(z.key)}" data-v="${esc(v)}" aria-pressed="${v === z.speed}">${v === 0 ? 'Auto' : esc(v)}</button>`).join('')}</div>
+    </div>` : ''}
     <div class="field">
       <div class="label">Apagar sola dentro de</div>
       <div class="chips">${[0, 30, 60, 90].map((v) => `<button class="chip" data-act="sleep" data-key="${z.key}" data-v="${v}" aria-pressed="${v === z.sleep}">${v ? `${v} min` : 'Nunca'}</button>`).join('')}</div>
@@ -579,17 +630,19 @@ function renderZonePanel(withChart = true) {
       ${hasAngles ? `<div class="row setting"><div><strong>Dirección del aire</strong><div class="muted small">En calor ${angleText(z.heatAngles, z.heatAngle)} · En frío ${angleText(z.coldAngles, z.coldAngle)}</div></div></div>` : ''}
       <div class="row setting"><div><strong>Antihielo</strong><div class="muted small">${z.antifreeze ? 'Activado' : 'Desactivado'}</div></div></div>
       <p class="muted small">Estos dos ajustes se muestran, pero la máquina no deja cambiarlos por la red local: hay que hacerlo desde el termostato o la app oficial.</p>
-      ${z.battery != null ? `<div class="row setting"><div><strong>Pila del termostato</strong></div><span>${z.battery} %</span></div>` : ''}
+      ${z.battery != null ? `<div class="row setting"><div><strong>Pila del termostato</strong></div><span>${esc(z.battery)} %</span></div>` : ''}
     </details>
     <div class="field">
-      <div class="label">Últimas 24 horas</div>
+      <div class="label">Historial</div>
+      <div class="chips">${[[24, '24 h'], [168, '7 días'], [720, '30 días']].map(([h, t]) => `<button class="chip" data-act="hist" data-v="${h}" aria-pressed="${h === S.histHours}">${t}</button>`).join('')}</div>
       <div id="chart" class="${modeOf(z).cls}">${chart}</div>
     </div>`);
+  dlg.scrollTop = scroll;
   if (withChart) loadChart(z.key);
 }
 
 async function loadChart(key) {
-  const rows = await guard(() => api(`history?zone=${encodeURIComponent(key)}&hours=24`));
+  const rows = await guard(() => api(`history?zone=${encodeURIComponent(key)}&hours=${S.histHours}`));
   const box = dlg.querySelector('#chart');
   if (!box || S.openZone !== key) return;
   box.innerHTML = chartSvg(rows ?? []);
@@ -837,6 +890,9 @@ const actions = {
   step(el) { stepZone(el.dataset.key, Number(el.dataset.d)); },
   mode(el) { sendZone(el.dataset.key, { mode: Number(el.dataset.mode) }); },
   sleep(el) { sendZone(el.dataset.key, { sleep: Number(el.dataset.v) }); },
+  speed(el) { sendZone(el.dataset.key, { speed: Number(el.dataset.v) }); },
+  hist(el) { S.histHours = Number(el.dataset.v); renderZonePanel(true); },
+  'retry-boot'() { boot(); },
   press(el) { el.setAttribute('aria-pressed', el.getAttribute('aria-pressed') !== 'true'); },
   pick(el) { for (const c of el.parentElement.children) c.setAttribute('aria-pressed', String(c === el)); },
   async 'house-mode'(el) {
@@ -844,8 +900,8 @@ const actions = {
     for (const z of zones()) setLocal(z.key, { mode });
     renderView();
     const st = await guard(() => api('bulk', { method: 'POST', body: { keys: 'all', mode } }));
-    S.local = {};
-    if (st) { S.state = st; toast(`Modo ${MODE[mode]?.name.toLowerCase() ?? mode}`); }
+    releaseLocal(zones().map((z) => z.key));
+    if (st) { freshState(st); toast(`Modo ${MODE[mode]?.name.toLowerCase() ?? mode}`); }
     render();
   },
   'routine-view'(el) { S.routineView = el.dataset.v; renderView(); },
@@ -854,15 +910,15 @@ const actions = {
     for (const z of zones()) setLocal(z.key, { on });
     renderView();
     const st = await guard(() => api('bulk', { method: 'POST', body: { keys: 'all', on } }));
-    S.local = {};
-    if (st) { S.state = st; toast(on ? 'Todo encendido' : 'Todo apagado'); }
+    releaseLocal(zones().map((z) => z.key));
+    if (st) { freshState(st); toast(on ? 'Todo encendido' : 'Todo apagado'); }
     render();
   },
   async 'run-scene'(el) {
     el.disabled = true;
     const st = await guard(() => api(`scenes/${el.dataset.id}/run`, { method: 'POST', body: {} }));
     el.disabled = false;
-    if (st) { S.state = st; toast('Escena aplicada'); }
+    if (st) { freshState(st); toast('Escena aplicada'); }
     render();
   },
   'edit-scene'(el) { scenePanel(el.dataset.id ? Number(el.dataset.id) : null); },
@@ -985,7 +1041,7 @@ const forms = {
     if (await guard(() => api('auth/login', { method: 'POST', body: { password: fd.get('password') } }))) await boot();
   },
   async password(fd) {
-    if (await guard(() => api('auth/setup', { method: 'POST', body: { password: fd.get('password') } }))) {
+    if (await guard(() => api('auth/setup', { method: 'POST', body: { password: fd.get('password'), current: fd.get('current') ?? undefined } }))) {
       toast('Contraseña guardada'); document.activeElement?.blur(); await boot();
     }
   },
@@ -1004,7 +1060,7 @@ const forms = {
     const mode = form.querySelector('[data-group="mode"] [aria-pressed="true"]').dataset.v;
     const body = { keys, setpoint: Number($('#bulk-value').dataset.v), on: pick === '' ? undefined : pick === '1', mode: mode === '' ? undefined : Number(mode) };
     const st = await guard(() => api('bulk', { method: 'POST', body }));
-    if (st) { S.state = st; S.local = {}; closePanel(); toast('Temperatura aplicada'); render(); }
+    if (st) { freshState(st); for (const k of keys) if (!timers[`${k}:p`] && !inflight[k]) delete S.local[k]; closePanel(); toast('Temperatura aplicada'); render(); }
   },
   async scene(fd, form) {
     await saveItem('scenes', form, { name: fd.get('name'), ...readActionBody(form) });
@@ -1044,12 +1100,25 @@ document.addEventListener('submit', (e) => {
   forms[form.dataset.form]?.(new FormData(form), form);
 });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (S.unreachable) boot(); else poll(); } });
 
 // ---- Arranque ----
 
+// Si Céfiro no contesta al abrir la app (el móvil aún no ha cogido la WiFi), no se da nada por
+// supuesto: se avisa y se reintenta solo cada pocos segundos y al volver a la app.
+let bootRetry;
 async function boot() {
-  S.session = await guard(() => api('session')) ?? { passwordSet: false, authed: false };
+  clearTimeout(bootRetry);
+  try {
+    S.session = await api('session');
+    S.unreachable = false;
+  } catch {
+    S.session = null;
+    S.unreachable = true;
+    render();
+    bootRetry = setTimeout(boot, 5000);
+    return;
+  }
   if (canUse()) {
     S.state = await guard(() => api('state'));
     await guard(loadLists);
